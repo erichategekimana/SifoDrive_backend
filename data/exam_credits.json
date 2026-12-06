@@ -57,9 +57,9 @@
   "0780842458": {
     "phone_number": "0780842458",
     "user_id": null,
-    "credits": 1,
+    "credits": 0,
     "total_purchased": 27,
-    "total_consumed": 26,
+    "total_consumed": 27,
     "transactions": [
       {
         "tx_id": "MOMO-CD77AE2D4D",
@@ -178,7 +178,7 @@
       }
     ],
     "last_purchased_at": "2026-12-06T07:45:41.886669+00:00",
-    "updated_at": "2026-12-06T07:46:03.237959+00:00",
+    "updated_at": "2026-12-06T08:20:05.869852+00:00",
     "full_name": "deve loper"
   },
   "+250780842458": {
@@ -188,7 +188,7 @@
     "total_consumed": 0,
     "transactions": [],
     "full_name": "deve loper",
-    "updated_at": "2026-12-06T07:44:59.559236+00:00"
+    "updated_at": "2026-12-06T08:19:27.831187+00:00"
   },
   "+250786113186": {
     "phone_number": "+250786113186",

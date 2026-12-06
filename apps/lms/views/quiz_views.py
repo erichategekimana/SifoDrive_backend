@@ -204,7 +204,27 @@ class QuizListCreateView(SuccessResponseMixin, generics.ListCreateAPIView):
             if status_filter:
                 allowed_quizzes = [q for q in allowed_quizzes if q.status.lower() == status_filter.lower()]
 
-            return self.success_response(data=QuizListSerializer(allowed_quizzes, many=True, context={"request": request}).data)
+            # Batch-load the student's latest submission per quiz in 1 query (eliminates N+1 HTTP calls)
+            quiz_ids = [q.id for q in allowed_quizzes]
+            my_submissions_by_quiz = {}
+            if quiz_ids:
+                for sub in (
+                    QuizSubmission.objects.filter(student=user, quiz_id__in=quiz_ids)
+                    .order_by("submitted_at")
+                ):
+                    my_submissions_by_quiz[sub.quiz_id] = sub
+
+            return self.success_response(
+                data=QuizListSerializer(
+                    allowed_quizzes,
+                    many=True,
+                    context={
+                        "request": request,
+                        "unlocked_quiz_ids": unlocked_quiz_ids,
+                        "my_submissions_by_quiz": my_submissions_by_quiz,
+                    },
+                ).data
+            )
 
         # Tutors see all non-draft quizzes that admins published, so they can manage/lock/unlock for their cohorts
         if request.user.is_authenticated and request.user.role == UserRole.TUTOR:

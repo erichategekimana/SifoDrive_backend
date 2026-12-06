@@ -177,8 +177,36 @@ class QuizListSerializer(serializers.ModelSerializer):
     calculated_total_points = serializers.IntegerField(read_only=True)
 
     is_locked = serializers.SerializerMethodField()
+    my_submission = serializers.SerializerMethodField()
+    my_score = serializers.SerializerMethodField()
+
+    def get_my_submission(self, obj):
+        submissions_map = self.context.get("my_submissions_by_quiz")
+        if submissions_map is None:
+            return None
+        sub = submissions_map.get(obj.id)
+        if not sub:
+            return None
+        return {
+            "id": str(sub.id),
+            "score": sub.score,
+            "feedback": sub.feedback,
+            "status": sub.status,
+            "submitted_at": sub.submitted_at.isoformat() if sub.submitted_at else None,
+            "is_passed": sub.is_passed,
+        }
+
+    def get_my_score(self, obj):
+        submissions_map = self.context.get("my_submissions_by_quiz")
+        if submissions_map is None:
+            return None
+        sub = submissions_map.get(obj.id)
+        return sub.score if sub else None
 
     def get_is_locked(self, obj):
+        unlocked_quiz_ids = self.context.get("unlocked_quiz_ids")
+        if unlocked_quiz_ids is not None:
+            return obj.id not in unlocked_quiz_ids
         request = self.context.get("request")
         user = getattr(request, "user", None)
         if user and user.is_authenticated:
@@ -251,8 +279,9 @@ class QuizListSerializer(serializers.ModelSerializer):
             "allow_tutor_scheduling", "allow_tutor_edit_instructions",
             "allow_tutor_edit_duration", "allow_tutor_edit_attempts",
             "created_by", "created_by_name", "created_by_detail", "created_at", "updated_at",
+            "my_submission", "my_score",
         ]
-        read_only_fields = ["id", "status", "question_count", "calculated_total_points", "is_locked", "created_at", "updated_at"]
+        read_only_fields = ["id", "status", "question_count", "calculated_total_points", "is_locked", "my_submission", "my_score", "created_at", "updated_at"]
 
 
 class QuizDetailSerializer(QuizListSerializer):
