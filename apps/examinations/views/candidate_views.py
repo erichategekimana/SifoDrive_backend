@@ -231,15 +231,8 @@ def _is_session_authorized(request, session: Dict[str, Any]) -> bool:
     if token and ExamEngineService.verify_session_token(token, str(session.get("id"))):
         return True
 
-    # 4. Check candidate phone or candidate access token matching the session
+    # 4. Check candidate access token matching the session
     session_student = str(session.get("student_id") or "")
-    candidate_phone = request.query_params.get("phone") or request.query_params.get("phone_number")
-    if candidate_phone and session_student:
-        norm_req = ExamCreditService.normalize_identifier(candidate_phone)
-        norm_sess = ExamCreditService.normalize_identifier(session_student)
-        if norm_req and norm_sess and (norm_req == norm_sess or norm_req[-9:] == norm_sess[-9:]):
-            return True
-
     cand_token = request.META.get("HTTP_X_CANDIDATE_TOKEN")
     if cand_token and session_student and ExamCreditService.verify_candidate_access_token(cand_token, session_student):
         return True
@@ -401,6 +394,7 @@ class StudentExamStartView(SuccessResponseMixin, APIView):
             )
 
         formatted = _format_active_session(session)
+        formatted["launch_token"] = ExamEngineService.generate_launch_token(str(session.get("id")))
         return self.success_response(
             data=formatted,
             message="Official examination started. Timer has begun (20 minutes).",
@@ -425,12 +419,21 @@ class CandidateSessionDetailView(SuccessResponseMixin, APIView):
                 status_code=status.HTTP_404_NOT_FOUND,
             )
 
+        claimed_token = None
         if not _is_session_authorized(request, session):
-            return self.error_response(
-                code="SESSION_UNAUTHORIZED",
-                message="Unauthorized access to this examination session. Session verification token is required.",
-                status_code=status.HTTP_401_UNAUTHORIZED,
+            raw_token = (
+                request.META.get("HTTP_X_EXAM_TOKEN")
+                or request.query_params.get("token")
+                or request.query_params.get("session_token")
             )
+            claimed_token = ExamEngineService.claim_launch_token(raw_token, str(session_id)) if raw_token else None
+            if not claimed_token:
+                return self.error_response(
+                    code="SESSION_UNAUTHORIZED",
+                    message="Unauthorized access to this examination session. Session verification token is required.",
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                )
+            session = ExamEngineService.get_session(str(session_id)) or session
 
         # Check if active session expired
         if session.get("status") == "ACTIVE":
@@ -450,6 +453,8 @@ class CandidateSessionDetailView(SuccessResponseMixin, APIView):
             formatted = _format_results_session(session)
         else:
             formatted = _format_active_session(session)
+            if claimed_token:
+                formatted["session_token"] = claimed_token
 
         return self.success_response(
             data=formatted,
@@ -685,20 +690,21 @@ class PublicExamCreditsView(SuccessResponseMixin, APIView):
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
 
+        balance = dict(ExamCreditService.get_credit_balance(clean_digits))
         is_auth = _is_candidate_authorized(request, clean_digits)
         if not is_auth:
             return self.success_response(
                 data={
                     "identifier": clean_digits,
+                    "is_registered": bool(balance.get("is_registered")),
                     "full_name": None,
                     "candidate_name": None,
-                    "credits": 0,
+                    "credits": balance.get("credits", 0),
                     "is_authorized": False,
                 },
-                message="Unauthorized access to candidate details.",
+                message="Balance lookup retrieved (OTP required for full access).",
             )
 
-        balance = dict(ExamCreditService.get_credit_balance(clean_digits))
         balance["is_authorized"] = True
 
         return self.success_response(
@@ -884,6 +890,7 @@ class PublicExamStartView(SuccessResponseMixin, APIView):
         )
 
         formatted = _format_active_session(session)
+        formatted["launch_token"] = ExamEngineService.generate_launch_token(str(session.get("id")))
         return self.success_response(
             data=formatted,
             message="Practice exam started. Timer has begun (20 minutes). Fullscreen recommended.",

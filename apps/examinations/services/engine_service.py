@@ -57,6 +57,46 @@ class ExamEngineService:
 
     EXAM_SESSION_SALT = "sifo-exam-session-salt-v1"
     EXAM_SESSION_MAX_AGE = 60 * 60 * 24  # 24 hours valid
+    EXAM_LAUNCH_SALT = "sifo-exam-launch-salt-v1"
+    EXAM_LAUNCH_MAX_AGE = 60 * 5  # 5 minutes to claim launch URL
+
+    @classmethod
+    def generate_launch_token(cls, session_id: str) -> str:
+        """Issues a short-lived, one-time launch token for opening an exam tab."""
+        from django.core import signing
+        payload = {
+            "session_id": str(session_id),
+            "type": "exam_launch",
+            "iat": timezone.now().isoformat(),
+        }
+        return signing.dumps(payload, salt=cls.EXAM_LAUNCH_SALT)
+
+    @classmethod
+    def claim_launch_token(cls, token: Optional[str], session_id: str) -> Optional[str]:
+        """Verifies and atomically claims a one-time launch token, returning the real session_token."""
+        from django.core import signing
+        if not token or not isinstance(token, str):
+            return None
+        try:
+            payload = signing.loads(token.strip(), salt=cls.EXAM_LAUNCH_SALT, max_age=cls.EXAM_LAUNCH_MAX_AGE)
+            if not isinstance(payload, dict) or payload.get("type") != "exam_launch":
+                return None
+            if str(payload.get("session_id")) != str(session_id):
+                return None
+        except Exception:
+            return None
+
+        session = cls.get_session(str(session_id))
+        if not session or session.get("launch_token_claimed"):
+            return None
+
+        session["launch_token_claimed"] = True
+        if not session.get("session_token"):
+            session["session_token"] = cls.generate_session_token(
+                str(session_id), str(session.get("student_id") or "")
+            )
+        cls._save_session_record(session)
+        return str(session["session_token"])
 
     @classmethod
     def generate_session_token(cls, session_id: str, candidate_identifier: str = "") -> str:

@@ -25,7 +25,7 @@ class ExamCreditService:
     """Manages practice exam credits and MoMo purchases for Guest/Public users."""
 
     CANDIDATE_ACCESS_SALT = "sifo-candidate-access-salt-v1"
-    CANDIDATE_ACCESS_MAX_AGE = 60 * 60 * 12  # 12 hours valid
+    CANDIDATE_ACCESS_MAX_AGE = 60 * 60 * 5  # 5 hours valid
 
     @classmethod
     def generate_candidate_access_token(cls, phone_or_id: str) -> str:
