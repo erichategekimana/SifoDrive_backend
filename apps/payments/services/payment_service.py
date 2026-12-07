@@ -222,11 +222,13 @@ class PaymentService:
                 financial_transaction_id=financial_tx_id,
                 webhook_payload=payload,
             )
+            tuition_result = cls.fulfill_student_tuition(ref_str)
             return {
                 "success": True,
                 "reference_id": ref_str,
                 "payment_status": "SUCCESSFUL",
-                "message": fulfillment.get("message", "Payment fulfilled successfully."),
+                "message": (tuition_result or {}).get("message")
+                or fulfillment.get("message", "Payment fulfilled successfully."),
             }
 
         elif raw_status in ("FAIL", "FAILED", "REJECTED", "TIMEOUT"):
@@ -256,6 +258,135 @@ class PaymentService:
         }
 
     @classmethod
+    def fulfill_student_tuition(cls, reference_id: str) -> Optional[Dict[str, Any]]:
+        """
+        Idempotently fulfills a successful STUDENT_TUITION payment:
+        upgrades an active GUEST payer to STUDENT and ensures student_id assignment.
+        """
+        try:
+            from apps.payments.models import Transaction
+            from apps.accounts.constants import AccountStatus, UserRole
+            from apps.accounts.services.student_service import StudentService
+
+            ref_uuid = uuid.UUID(reference_id) if isinstance(reference_id, str) else reference_id
+            tx = (
+                Transaction.objects.select_related("payer")
+                .filter(idempotency_key=ref_uuid, fee_type="STUDENT_TUITION")
+                .first()
+            )
+            if not tx or not tx.payer:
+                return None
+
+            payer = tx.payer
+            if payer.role == UserRole.GUEST and payer.status == AccountStatus.ACTIVE and payer.is_active:
+                if not payer.privacy_policy_accepted:
+                    payer.privacy_policy_accepted = True
+                    payer.privacy_policy_accepted_at = timezone.now()
+                    payer.save(update_fields=["privacy_policy_accepted", "privacy_policy_accepted_at"])
+                StudentService.upgrade_guest_to_student(payer)
+
+            if payer.role == UserRole.STUDENT:
+                from apps.accounts.models.student import (
+                    StudentProfile,
+                    TuitionPaymentMethod,
+                    TuitionPaymentStatus,
+                )
+                from apps.live_classes.services import CohortService
+
+                profile, _ = StudentProfile.objects.get_or_create(user=payer)
+                profile.tuition_payment_status = TuitionPaymentStatus.PAID
+                profile.tuition_payment_method = TuitionPaymentMethod.MOMO
+                # Auto-assign MTN MoMo transaction reference just like payment status
+                profile.tuition_payment_reference = (
+                    (tx.provider_transaction_id or "").strip() or str(reference_id)
+                )
+                profile.tuition_updated_at = timezone.now()
+                profile.save(
+                    update_fields=[
+                        "tuition_payment_status",
+                        "tuition_payment_method",
+                        "tuition_payment_reference",
+                        "tuition_updated_at",
+                        "updated_at",
+                    ]
+                )
+
+                CohortService.confirm_reserved_or_enroll_student(payer)
+                if not payer.student_id:
+                    StudentService.assign_student_id(payer)
+
+            return {
+                "upgraded": True,
+                "role": payer.role,
+                "student_id": payer.student_id,
+                "message": "Tuition payment confirmed and student access activated.",
+            }
+        except Exception as exc:
+            logger.error("Failed to fulfill student tuition for ref=%s: %s", reference_id, exc)
+            return None
+
+    @classmethod
+    def check_tuition_payment_status(cls, reference_id: str, user) -> Dict[str, Any]:
+        """
+        Checks the MoMo status for a STUDENT_TUITION transaction belonging to `user`,
+        fulfilling upgrade immediately when SUCCESSFUL.
+        """
+        from apps.payments.models import Transaction
+
+        ref_uuid = uuid.UUID(reference_id) if isinstance(reference_id, str) else reference_id
+        tx = Transaction.objects.filter(
+            idempotency_key=ref_uuid,
+            payer=user,
+            fee_type="STUDENT_TUITION",
+        ).first()
+        if not tx:
+            raise ValueError("Tuition transaction not found.")
+
+        if tx.status == "SUCCESSFUL":
+            cls.fulfill_student_tuition(reference_id)
+            return {"reference_id": reference_id, "status": "SUCCESSFUL", "upgraded": True}
+
+        if tx.status == "FAILED":
+            return {"reference_id": reference_id, "status": "FAILED", "reason": tx.failed_reason}
+
+        momo_res = cls.check_momo_status(reference_id)
+        raw_status = (momo_res.get("status") or "PENDING").upper()
+
+        if raw_status in ("SUCCESS", "SUCCESSFUL"):
+            cls.record_successful_transaction(
+                reference_id=reference_id,
+                financial_transaction_id=momo_res.get("financialTransactionId"),
+                webhook_payload=momo_res,
+            )
+            cls.fulfill_student_tuition(reference_id)
+            return {"reference_id": reference_id, "status": "SUCCESSFUL", "upgraded": True}
+
+        if raw_status in ("FAIL", "FAILED", "REJECTED", "TIMEOUT"):
+            reason = momo_res.get("reason") or "Payment was rejected or cancelled."
+            cls.record_failed_transaction(reference_id=reference_id, reason=reason, webhook_payload=momo_res)
+            return {"reference_id": reference_id, "status": "FAILED", "reason": reason}
+
+        return {"reference_id": reference_id, "status": "PENDING"}
+
+    @classmethod
     def has_active_tuition(cls, user) -> bool:
-        """Check if a student has a paid and active tuition subscription."""
-        return False
+        """Check if a student has a PAID or CONDITIONAL tuition standing."""
+        if not user or not getattr(user, "is_authenticated", False):
+            return False
+        from apps.accounts.models.student import StudentProfile, TuitionPaymentStatus
+        from apps.payments.models import Transaction
+
+        profile = StudentProfile.objects.filter(user=user).only(
+            "tuition_payment_status", "tuition_exempt"
+        ).first()
+        if profile and (
+            profile.tuition_exempt
+            or profile.tuition_payment_status in (TuitionPaymentStatus.PAID, TuitionPaymentStatus.CONDITIONAL)
+        ):
+            return True
+
+        return Transaction.objects.filter(
+            payer=user,
+            fee_type="STUDENT_TUITION",
+            status="SUCCESSFUL",
+        ).exists()

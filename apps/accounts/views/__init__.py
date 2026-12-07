@@ -44,6 +44,7 @@ from apps.accounts.views.admin_views import (
     AdminUserRoleUpdateView,
     AdminUserStatusUpdateView,
     AdminUserTutorAssignView,
+    AdminUserTuitionUpdateView,
 )
 
 # Agents & Staff management
@@ -109,6 +110,7 @@ __all__ = [
     "AdminUserRoleUpdateView",
     "AdminUserStatusUpdateView",
     "AdminUserTutorAssignView",
+    "AdminUserTuitionUpdateView",
     # Agents & Staff
     "StaffOverviewMetricsView",
     "StaffListCreateView",

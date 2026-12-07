@@ -175,15 +175,13 @@ class QuizListCreateView(SuccessResponseMixin, generics.ListCreateAPIView):
         # A quiz being published by admins does not mean students get it; it is controlled by tutors per cohort.
         if request.user.is_authenticated and request.user.role in (UserRole.STUDENT, UserRole.GUEST):
             user = request.user
-            enrolled_cohorts = user.enrolled_cohorts.filter(is_active=True)
-            if not enrolled_cohorts.exists():
-                enrolled_cohorts = user.enrolled_cohorts.all()
-            if not enrolled_cohorts.exists():
-                from apps.live_classes.models import Cohort
-                default_cohort = Cohort.objects.filter(is_active=True).first()
-                if default_cohort:
-                    default_cohort.students.add(user)
-                    enrolled_cohorts = user.enrolled_cohorts.all()
+            from django.db.models import Q
+            from django.utils import timezone
+            today = timezone.now().date()
+            enrolled_cohorts = (
+                user.enrolled_cohorts.filter(is_active=True)
+                .filter(Q(start_date__isnull=True) | Q(start_date__lte=today))
+            )
 
             enrolled_cohort_ids = list(enrolled_cohorts.values_list("id", flat=True))
             if not enrolled_cohort_ids:
@@ -280,15 +278,9 @@ class QuizDetailUpdateDeleteView(SoftDeleteMixin, SuccessResponseMixin, generics
                     enrolled_cohorts = user.enrolled_cohorts.filter(is_active=True)
                     if not enrolled_cohorts.exists():
                         enrolled_cohorts = user.enrolled_cohorts.all()
-                    if not enrolled_cohorts.exists():
-                        from apps.live_classes.models import Cohort
-                        default_cohort = Cohort.objects.filter(is_active=True).first()
-                        if default_cohort:
-                            default_cohort.students.add(user)
-                            enrolled_cohorts = user.enrolled_cohorts.all()
                     enrolled_cohort_ids = list(enrolled_cohorts.values_list("id", flat=True))
                     if not enrolled_cohort_ids:
-                        raise NotFound("Quiz not found.")
+                        raise PermissionDenied("You are not enrolled in an active cohort.")
                     is_unlocked = CohortQuizSchedule.objects.filter(
                         cohort_id__in=enrolled_cohort_ids,
                         quiz=quiz,

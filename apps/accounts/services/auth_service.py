@@ -16,7 +16,7 @@ from apps.core.exceptions import (
     UserNotFoundException,
 )
 from apps.core.utils import generate_numeric_otp, normalize_phone_number
-from apps.accounts.constants import AccountStatus
+from apps.accounts.constants import AccountStatus, UserRole
 from apps.accounts.models import OTPVerification
 
 User = get_user_model()
@@ -66,6 +66,9 @@ class AuthService:
         if user.status == AccountStatus.SUSPENDED:
             raise AccountSuspendedException("Your account has been suspended. Please contact support.")
 
+        if user.status in (AccountStatus.DEACTIVATED, getattr(AccountStatus, "BLACKLISTED", "BLACKLISTED")) or not user.is_active:
+            raise AccountSuspendedException("This account is no longer active. Please contact support.")
+
         if user.status == AccountStatus.PENDING_VERIFICATION:
             raise SifoDriveException(
                 "Account is pending verification. Please verify your phone number with the OTP received during registration.",
@@ -87,6 +90,17 @@ class AuthService:
 
         Raises: OTPRateLimitException if the hourly limit is exceeded.
         """
+        if purpose in ("LOGIN", "PASSWORD_RESET"):
+            existing_user = User.objects.filter(phone_number=phone_number).first()
+            if not existing_user:
+                raise UserNotFoundException()
+            if (
+                existing_user.is_suspended
+                or existing_user.status in (AccountStatus.DEACTIVATED, getattr(AccountStatus, "BLACKLISTED", "BLACKLISTED"))
+                or not existing_user.is_active
+            ):
+                raise AccountSuspendedException("This account is suspended or deactivated. Please contact support.")
+
         limit = settings.COMPLIANCE.get("OTP_ATTEMPT_LIMIT", 5)
         one_hour_ago = timezone.now() - timedelta(hours=1)
 
@@ -172,6 +186,11 @@ class AuthService:
         if user.is_suspended:
             raise AccountSuspendedException()
 
+        if user.status in (AccountStatus.DEACTIVATED, getattr(AccountStatus, "BLACKLISTED", "BLACKLISTED")) or (
+            user.status != AccountStatus.PENDING_VERIFICATION and not user.is_active
+        ):
+            raise AccountSuspendedException("This account is deactivated. Please contact support.")
+
         # First-time verification → activate the account
         if user.status == AccountStatus.PENDING_VERIFICATION:
             user.activate()
@@ -183,9 +202,12 @@ class AuthService:
             if user.role == UserRole.STUDENT and not user.enrolled_cohorts.exists():
                 try:
                     from apps.live_classes.services import CohortService
-                    CohortService.enroll_student_in_default_open_cohort(user)
+                    from apps.payments.models import TuitionConfig
+                    # Reserve a cohort seat using the live configured hold duration (default 72h)
+                    hold_hours = TuitionConfig.get_active().seat_hold_hours
+                    CohortService.reserve_seat_in_default_open_cohort(user, hold_hours=hold_hours)
                 except Exception as e:
-                    logger.warning("Could not auto-enroll verified student into open cohort: %s", e)
+                    logger.warning("Could not reserve seat for verified student: %s", e)
 
         logger.info(
             "OTP verified | user=%s purpose=%s",

@@ -1,10 +1,11 @@
 import logging
 from django.contrib.auth import get_user_model
+from django.db import transaction
 from django.utils import timezone
 
 from apps.core.exceptions import PermissionDeniedException
 from apps.core.utils import generate_student_id
-from apps.accounts.constants import UserRole
+from apps.accounts.constants import AccountStatus, UserRole
 from apps.accounts.models import StudentProfile
 
 User = get_user_model()
@@ -42,19 +43,29 @@ class StudentService:
                 "Only GUEST accounts can be upgraded to STUDENT."
             )
 
+        if user.status != AccountStatus.ACTIVE or not user.is_active:
+            raise PermissionDeniedException(
+                "Account must be verified and active before upgrading to STUDENT."
+            )
+
         user.role = UserRole.STUDENT
         user.save(update_fields=["role"])
 
         # Ensure extended profile exists
-        StudentProfile.objects.get_or_create(user=user)
+        profile, _ = StudentProfile.objects.get_or_create(user=user)
 
-        # Auto-enroll in default open cohort if not already enrolled in a cohort
+        # Enroll immediately only if tuition is already paid or exempt; otherwise hold a 72h seat
         if not user.enrolled_cohorts.exists():
             try:
                 from apps.live_classes.services import CohortService
-                CohortService.enroll_student_in_default_open_cohort(user)
+                from apps.payments.services.payment_service import PaymentService
+
+                if profile.tuition_exempt or PaymentService.has_active_tuition(user):
+                    CohortService.confirm_reserved_or_enroll_student(user)
+                else:
+                    CohortService.reserve_seat_in_default_open_cohort(user, hold_hours=72)
             except Exception as e:
-                logger.warning("Could not auto-enroll upgraded student into open cohort: %s", e)
+                logger.warning("Could not process cohort seat for upgraded student: %s", e)
 
         logger.info(
             "Guest upgraded to Student | user=%s",
@@ -74,19 +85,26 @@ class StudentService:
         if user.role != UserRole.STUDENT:
             raise ValueError("Only STUDENT role users can receive a Student ID.")
 
-        if user.student_id:
-            return user.student_id  # Already assigned — idempotent
+        with transaction.atomic():
+            locked_user = User.objects.select_for_update().get(pk=user.pk)
+            if locked_user.student_id:
+                user.student_id = locked_user.student_id
+                return locked_user.student_id  # Already assigned — idempotent
 
-        cohort = user.cohorts.first()
-        student_id = generate_student_id(cohort=cohort)
-        user.student_id = student_id
-        user.save(update_fields=["student_id"])
+            cohort = (
+                locked_user.enrolled_cohorts.filter(is_active=True).first()
+                or locked_user.enrolled_cohorts.first()
+            )
+            student_id = generate_student_id(cohort=cohort)
+            locked_user.student_id = student_id
+            locked_user.save(update_fields=["student_id"])
+            user.student_id = student_id
 
-        # Ensure enrollment profile exists with date set
-        StudentProfile.objects.update_or_create(
-            user=user,
-            defaults={"enrollment_date": timezone.now().date()},
-        )
+            # Ensure enrollment profile exists with date set
+            StudentProfile.objects.update_or_create(
+                user=locked_user,
+                defaults={"enrollment_date": timezone.now().date()},
+            )
 
         logger.info("Student ID assigned | %s → %s", str(user.id)[:8], student_id)
         return student_id

@@ -54,7 +54,15 @@ class LiveClassListCreateView(SuccessResponseMixin, generics.ListCreateAPIView):
 
         # Role filtering
         if user.role == UserRole.STUDENT:
-            student_cohort_ids = list(user.enrolled_cohorts.filter(is_active=True).values_list("id", flat=True))
+            from django.utils import timezone
+            today = timezone.now().date()
+            student_cohort_ids = list(
+                user.enrolled_cohorts.filter(is_active=True)
+                .filter(Q(start_date__isnull=True) | Q(start_date__lte=today))
+                .values_list("id", flat=True)
+            )
+            if not student_cohort_ids:
+                return qs.none()
             qs = qs.filter(
                 Q(cohort_id__in=student_cohort_ids) | Q(cohort__isnull=True),
                 is_published=True,
@@ -144,7 +152,15 @@ class LiveClassScheduleListCreateView(SuccessResponseMixin, generics.ListCreateA
 
         # Role filtering
         if user.role == UserRole.STUDENT:
-            student_cohort_ids = list(user.enrolled_cohorts.filter(is_active=True).values_list("id", flat=True))
+            from django.utils import timezone
+            today = timezone.now().date()
+            student_cohort_ids = list(
+                user.enrolled_cohorts.filter(is_active=True)
+                .filter(Q(start_date__isnull=True) | Q(start_date__lte=today))
+                .values_list("id", flat=True)
+            )
+            if not student_cohort_ids:
+                return qs.none()
             qs = qs.filter(
                 Q(cohort_id__in=student_cohort_ids) | Q(cohort__isnull=True),
                 is_published=True,

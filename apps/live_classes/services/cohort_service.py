@@ -259,8 +259,8 @@ class CohortService:
         if user.role != UserRole.STUDENT:
             return None
 
-        open_cohort = cls.get_default_open_cohort()
-        if not open_cohort:
+        candidate = cls.get_default_open_cohort()
+        if not candidate:
             logger.warning(
                 "No open cohort found to auto-enroll student %s (phone=%s). Student will wait for cohort assignment.",
                 str(user.id)[:8],
@@ -268,10 +268,23 @@ class CohortService:
             )
             return None
 
+        # Lock the cohort row inside the atomic transaction to prevent capacity race conditions
+        open_cohort = (
+            Cohort.objects.select_for_update()
+            .filter(pk=candidate.pk, is_active=True)
+            .first()
+        )
+        if not open_cohort or open_cohort.status != CohortStatus.OPEN:
+            return None
+
         if open_cohort.students.filter(pk=user.pk).exists():
             if not user.student_id:
                 cls.assign_student_id(user, open_cohort)
             return open_cohort
+
+        if open_cohort.max_capacity and open_cohort.effective_occupied_seats >= open_cohort.max_capacity:
+            open_cohort.evaluate_status(save=True)
+            return None
 
         open_cohort.students.add(user)
         if not user.student_id:
@@ -287,6 +300,164 @@ class CohortService:
             user.student_id,
         )
         return open_cohort
+
+    @classmethod
+    @transaction.atomic
+    def reserve_seat_in_default_open_cohort(cls, user: User, hold_hours: int = 72) -> Optional[Cohort]:
+        """
+        Reserve a seat for `hold_hours` (default 72h) in the current default OPEN cohort
+        for a newly verified unpaid STUDENT. Does NOT grant course access or assign student_id
+        until tuition payment confirms.
+        """
+        from datetime import timedelta
+        from apps.accounts.models import StudentProfile
+
+        if user.role != UserRole.STUDENT:
+            return None
+
+        if user.enrolled_cohorts.exists():
+            return user.enrolled_cohorts.first()
+
+        profile, _ = StudentProfile.objects.select_for_update().get_or_create(user=user)
+        now = timezone.now()
+
+        # Idempotent if student already has an active unexpired reservation
+        if (
+            profile.reserved_cohort_id
+            and profile.reservation_expires_at
+            and profile.reservation_expires_at > now
+        ):
+            return profile.reserved_cohort
+
+        candidate = cls.get_default_open_cohort()
+        if not candidate:
+            logger.warning(
+                "No open cohort found to reserve seat for student %s (phone=%s).",
+                str(user.id)[:8],
+                user.phone_number,
+            )
+            return None
+
+        open_cohort = (
+            Cohort.objects.select_for_update()
+            .filter(pk=candidate.pk, is_active=True)
+            .first()
+        )
+        if not open_cohort or open_cohort.status != CohortStatus.OPEN:
+            return None
+
+        if open_cohort.max_capacity and open_cohort.effective_occupied_seats >= open_cohort.max_capacity:
+            open_cohort.evaluate_status(save=True)
+            return None
+
+        profile.reserved_cohort = open_cohort
+        profile.reservation_expires_at = now + timedelta(hours=hold_hours)
+        profile.save(update_fields=["reserved_cohort", "reservation_expires_at", "updated_at"])
+        open_cohort.evaluate_status(save=True)
+
+        logger.info(
+            "Reserved 72h seat for student %s in cohort %s (expires=%s, occupied=%d/%d).",
+            str(user.id)[:8],
+            open_cohort.code,
+            profile.reservation_expires_at.isoformat(),
+            open_cohort.effective_occupied_seats,
+            open_cohort.max_capacity,
+        )
+        return open_cohort
+
+    @classmethod
+    @transaction.atomic
+    def confirm_reserved_or_enroll_student(cls, user: User) -> Optional[Cohort]:
+        """
+        Convert a paid student's reserved seat into full cohort enrollment (or enroll into
+        the current OPEN cohort if no valid reservation exists).
+        Even if the reserved cohort closed or started during the 72h hold, the student's
+        reserved spot is honored as long as the cohort has not ENDED.
+        """
+        from apps.accounts.models import StudentProfile
+
+        if user.role != UserRole.STUDENT:
+            return None
+
+        if user.enrolled_cohorts.exists():
+            cohort = user.enrolled_cohorts.filter(is_active=True).first() or user.enrolled_cohorts.first()
+            if cohort and not user.student_id:
+                cls.assign_student_id(user, cohort)
+            StudentProfile.objects.filter(user=user).update(
+                reserved_cohort=None,
+                reservation_expires_at=None,
+            )
+            return cohort
+
+        profile, _ = StudentProfile.objects.select_for_update().get_or_create(user=user)
+        now = timezone.now()
+        target_cohort = None
+
+        if profile.reserved_cohort_id:
+            locked_reserved = (
+                Cohort.objects.select_for_update()
+                .filter(pk=profile.reserved_cohort_id, is_active=True)
+                .first()
+            )
+            if locked_reserved and locked_reserved.status != CohortStatus.ENDED:
+                has_valid_hold = bool(profile.reservation_expires_at and profile.reservation_expires_at > now)
+                has_spare_seat = (
+                    not locked_reserved.max_capacity
+                    or locked_reserved.students.count() < locked_reserved.max_capacity
+                )
+                if has_valid_hold or (locked_reserved.status == CohortStatus.OPEN and has_spare_seat):
+                    target_cohort = locked_reserved
+
+        if target_cohort:
+            target_cohort.students.add(user)
+            profile.reserved_cohort = None
+            profile.reservation_expires_at = None
+            if not profile.enrollment_date:
+                profile.enrollment_date = now.date()
+            profile.save(update_fields=["reserved_cohort", "reservation_expires_at", "enrollment_date", "updated_at"])
+            if not user.student_id:
+                cls.assign_student_id(user, target_cohort)
+            target_cohort.evaluate_status(save=True)
+            logger.info(
+                "Confirmed reserved cohort %s for paid student %s (student_id=%s).",
+                target_cohort.code,
+                str(user.id)[:8],
+                user.student_id,
+            )
+            return target_cohort
+
+        # Clear stale reservation and fall back to current OPEN cohort
+        if profile.reserved_cohort_id or profile.reservation_expires_at:
+            profile.reserved_cohort = None
+            profile.reservation_expires_at = None
+            profile.save(update_fields=["reserved_cohort", "reservation_expires_at", "updated_at"])
+
+        return cls.enroll_student_in_default_open_cohort(user)
+
+    @classmethod
+    @transaction.atomic
+    def release_expired_reservations(cls) -> int:
+        """
+        Releases expired 72h seat holds without deleting user accounts,
+        and re-evaluates affected cohorts so freed seats become available again.
+        """
+        from apps.accounts.models import StudentProfile
+
+        now = timezone.now()
+        expired_qs = StudentProfile.objects.select_for_update().filter(
+            reserved_cohort__isnull=False,
+            reservation_expires_at__lte=now,
+        )
+        cohort_ids = set(expired_qs.values_list("reserved_cohort_id", flat=True))
+        released_count = expired_qs.update(reserved_cohort=None, reservation_expires_at=None)
+
+        if cohort_ids:
+            for cohort in Cohort.objects.select_for_update().filter(pk__in=cohort_ids):
+                cohort.evaluate_status(save=True)
+
+        if released_count:
+            logger.info("Released %d expired cohort seat reservation(s).", released_count)
+        return released_count
 
     @classmethod
     @transaction.atomic

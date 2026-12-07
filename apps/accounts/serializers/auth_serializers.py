@@ -198,12 +198,7 @@ class StudentRegistrationSerializer(BaseRegistrationSerializer):
         user.set_password(password)
         user.save()
 
-        try:
-            from apps.live_classes.services import CohortService
-            CohortService.enroll_student_in_default_open_cohort(user)
-        except Exception as e:
-            logger.warning("Could not auto-enroll registering student in default open cohort: %s", e)
-
+        # Defer cohort enrollment & student_id assignment until OTP verification activates the account
         return user
 
 

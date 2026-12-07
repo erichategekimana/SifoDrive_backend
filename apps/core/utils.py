@@ -148,6 +148,8 @@ class PhoneNumberUtils:
         try:
             parsed = phonenumbers.parse(phone, default_region)
             if phonenumbers.is_valid_number(parsed):
+                if default_region == "RW" and parsed.country_code != 250:
+                    return None
                 return phonenumbers.format_number(
                     parsed, phonenumbers.PhoneNumberFormat.E164
                 )
@@ -254,9 +256,12 @@ def generate_student_id_for_cohort(cohort, year: Optional[int] = None) -> str:
 
     prefix = f"SDS{cohort_id_str}{year}"
 
-    existing_ids = list(
-        User.objects.filter(student_id__startswith=prefix).values_list("student_id", flat=True)
-    )
+    from django.db import transaction
+
+    qs = User.objects.filter(student_id__startswith=prefix)
+    if transaction.get_connection().in_atomic_block:
+        qs = qs.select_for_update()
+    existing_ids = list(qs.values_list("student_id", flat=True))
     max_num = 0
     for sid in existing_ids:
         suffix = sid[len(prefix):]

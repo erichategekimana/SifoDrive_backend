@@ -101,16 +101,37 @@ class Cohort(BaseModel):
         return f"{self.name} [{self.identifier or '---'}] ({self.code})"
 
     def save(self, *args, **kwargs):
-        if not self.sequence_number:
-            max_seq = Cohort.objects.aggregate(models.Max("sequence_number"))["sequence_number__max"] or 0
-            self.sequence_number = max_seq + 1
-        if not self.identifier:
-            self.identifier = f"{self.sequence_number:03d}"
-        super().save(*args, **kwargs)
+        from django.db import transaction
+
+        with transaction.atomic():
+            if not self.sequence_number:
+                latest = (
+                    Cohort.objects.select_for_update()
+                    .order_by("-sequence_number")
+                    .only("sequence_number")
+                    .first()
+                )
+                self.sequence_number = (latest.sequence_number if latest and latest.sequence_number else 0) + 1
+            if not self.identifier:
+                self.identifier = f"{self.sequence_number:03d}"
+            super().save(*args, **kwargs)
 
     @property
     def student_count(self) -> int:
         return self.students.count()
+
+    @property
+    def active_reservation_count(self) -> int:
+        from django.utils import timezone
+        return (
+            self.seat_reservations.filter(reservation_expires_at__gt=timezone.now())
+            .exclude(user__in=self.students.all())
+            .count()
+        )
+
+    @property
+    def effective_occupied_seats(self) -> int:
+        return self.students.count() + self.active_reservation_count
 
     @property
     def tutor_count(self) -> int:
@@ -120,18 +141,27 @@ class Cohort(BaseModel):
         """
         Evaluate and auto-transition cohort status based on:
         1. End date passed -> 'ended'
-        2. Capacity reached when 'open' -> 'closed'
+        2. Effective occupied seats (enrolled + unexpired 72h holds) >= max_capacity when 'open' -> 'closed'
+        3. Closed before start_date with freed seats -> 'open'
         """
         from django.utils import timezone
         today = timezone.now().date()
         changed = False
+        occupied = self.effective_occupied_seats
 
         if self.end_date and self.end_date < today:
             if self.status != CohortStatus.ENDED:
                 self.status = CohortStatus.ENDED
                 changed = True
-        elif self.status == CohortStatus.OPEN and self.students.count() >= self.max_capacity:
+        elif self.status == CohortStatus.OPEN and occupied >= self.max_capacity:
             self.status = CohortStatus.CLOSED
+            changed = True
+        elif (
+            self.status == CohortStatus.CLOSED
+            and occupied < self.max_capacity
+            and (not self.start_date or self.start_date >= today)
+        ):
+            self.status = CohortStatus.OPEN
             changed = True
 
         if changed and save:

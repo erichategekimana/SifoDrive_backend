@@ -244,3 +244,88 @@ class AdminUserTutorAssignView(SuccessResponseMixin, APIView):
 
         target_user.save(update_fields=["assigned_tutor", "updated_at"])
         return self.success_response(data=AdminUserListSerializer(target_user).data, message=message)
+
+
+class AdminUserTuitionUpdateView(SuccessResponseMixin, APIView):
+    """
+    PATCH /api/v1/auth/users/<uuid:user_id>/tuition/
+    Update a student's financial payment status (PAID / CONDITIONAL / UNPAID),
+    separate payment method (MOMO / BANK_TRANSFER / SPONSORED), and reference.
+    When updated to PAID or CONDITIONAL, confirms cohort seat & Student ID automatically.
+    """
+    permission_classes = [IsTrainingAdminOrAbove]
+
+    def patch(self, request, user_id, *args, **kwargs):
+        from django.db import transaction
+        from django.utils import timezone
+        from apps.accounts.models.student import (
+            StudentProfile,
+            TuitionPaymentMethod,
+            TuitionPaymentStatus,
+        )
+        from apps.live_classes.services import CohortService
+        from apps.accounts.services.student_service import StudentService
+
+        try:
+            target_user = User.objects.get(id=user_id)
+        except User.DoesNotExist:
+            raise NotFound("Student not found.")
+
+        if target_user.role != UserRole.STUDENT:
+            raise ValidationError("Tuition payment status can only be managed for STUDENT accounts.")
+
+        new_status = (request.data.get("tuition_payment_status") or "").strip().upper()
+        new_method = (request.data.get("tuition_payment_method") or "").strip().upper() or None
+        new_reference = (request.data.get("tuition_payment_reference") or "").strip()
+
+        valid_statuses = {c[0] for c in TuitionPaymentStatus.choices}
+        valid_methods = {c[0] for c in TuitionPaymentMethod.choices}
+
+        if new_status not in valid_statuses:
+            raise ValidationError(f"Invalid payment status. Must be one of: {', '.join(sorted(valid_statuses))}.")
+
+        if new_method is not None and new_method not in valid_methods:
+            raise ValidationError(f"Invalid payment method. Must be one of: {', '.join(sorted(valid_methods))}.")
+
+        if new_status in (TuitionPaymentStatus.PAID, TuitionPaymentStatus.CONDITIONAL) and not new_method:
+            raise ValidationError("A payment method (MOMO, BANK_TRANSFER, or SPONSORED) is required when status is PAID or CONDITIONAL.")
+
+        if new_status == TuitionPaymentStatus.UNPAID:
+            new_method = None
+
+        with transaction.atomic():
+            profile, _ = StudentProfile.objects.select_for_update().get_or_create(user=target_user)
+            profile.tuition_payment_status = new_status
+            profile.tuition_payment_method = new_method
+            profile.tuition_payment_reference = new_reference
+            profile.tuition_updated_at = timezone.now()
+            profile.tuition_updated_by = request.user
+            profile.save(
+                update_fields=[
+                    "tuition_payment_status",
+                    "tuition_payment_method",
+                    "tuition_payment_reference",
+                    "tuition_updated_at",
+                    "tuition_updated_by",
+                    "updated_at",
+                ]
+            )
+
+            if new_status in (TuitionPaymentStatus.PAID, TuitionPaymentStatus.CONDITIONAL):
+                CohortService.confirm_reserved_or_enroll_student(target_user)
+                if not target_user.student_id:
+                    StudentService.assign_student_id(target_user)
+
+        target_user.refresh_from_db()
+        logger.info(
+            "Admin updated student tuition | student=%s status=%s method=%s ref=%s by=%s",
+            str(target_user.id)[:8],
+            new_status,
+            new_method,
+            new_reference[:24],
+            str(request.user.id)[:8],
+        )
+        return self.success_response(
+            data=AdminUserListSerializer(target_user).data,
+            message=f"Student payment status updated to {new_status}.",
+        )

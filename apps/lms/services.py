@@ -67,23 +67,28 @@ class ContentGateService:
         ):
             return False
 
-        # If parent module is student only, block non-students
-        if getattr(lesson.module, "is_student_only", False) and user.role != UserRole.STUDENT:
+        is_authenticated = bool(user and getattr(user, "is_authenticated", False))
+        user_role = getattr(user, "role", None) if is_authenticated else None
+
+        # Student-only module or lesson: strictly requires authenticated STUDENT
+        if getattr(lesson.module, "is_student_only", False) and user_role != UserRole.STUDENT:
+            return False
+        if lesson.is_student_only and user_role != UserRole.STUDENT:
             return False
 
-        # Free preview: anyone (even unauthenticated)
+        # Free preview (non-student-only): accessible to guests and unauthenticated users
         if lesson.is_free_preview:
             return True
 
-        if not (user and user.is_authenticated):
+        if not is_authenticated:
             return False
 
-        # Student-only: block guests
-        if lesson.is_student_only:
-            return user.role == UserRole.STUDENT
+        # Guests can only access free preview lessons
+        if user_role == UserRole.GUEST:
+            return False
 
         # Regular lesson: check cohort module unlock for students
-        if user.role == UserRole.STUDENT:
+        if user_role == UserRole.STUDENT:
             from .models import CohortModuleRelease
             cohort_ids = list(user.enrolled_cohorts.filter(is_active=True).values_list("id", flat=True))
             if not cohort_ids:
@@ -249,10 +254,24 @@ class ContentGateService:
             return qs.filter(is_free_preview=True)
 
         if is_student:
-            return qs  # Students see all published lessons
+            from .models import CohortModuleRelease
+            cohort_ids = list(user.enrolled_cohorts.filter(is_active=True).values_list("id", flat=True))
+            if not cohort_ids:
+                cohort_ids = list(user.enrolled_cohorts.all().values_list("id", flat=True))
+            if not cohort_ids:
+                return qs.filter(is_free_preview=True, is_student_only=False)
+            is_unlocked = CohortModuleRelease.objects.filter(
+                cohort_id__in=cohort_ids,
+                module=module,
+                is_published=True,
+                is_locked=False,
+            ).exists()
+            if not is_unlocked:
+                return qs.filter(is_free_preview=True, is_student_only=False)
+            return qs
 
-        # Guest: exclude student-only lessons
-        return qs.filter(is_student_only=False)
+        # Guest: only non-student-only free preview lessons
+        return qs.filter(is_free_preview=True, is_student_only=False)
 
 
 # ===========================================================================

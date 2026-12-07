@@ -48,6 +48,7 @@ from .views import (
     AdminUserRoleUpdateView,
     AdminUserStatusUpdateView,
     AdminUserTutorAssignView,
+    AdminUserTuitionUpdateView,
     AgentCommissionsListView,
     AgentFacilitateServiceView,
     AgentMonthlyPayoutView,
@@ -160,6 +161,7 @@ urlpatterns = [
     path("users/<uuid:user_id>/role/", AdminUserRoleUpdateView.as_view(), name="admin-user-role"),
     path("users/<uuid:user_id>/status/", AdminUserStatusUpdateView.as_view(), name="admin-user-status"),
     path("users/<uuid:user_id>/tutor/", AdminUserTutorAssignView.as_view(), name="admin-user-tutor"),
+    path("users/<uuid:user_id>/tuition/", AdminUserTuitionUpdateView.as_view(), name="admin-user-tuition"),
     path("admin/stats/", AdminDashboardStatsView.as_view(), name="admin-stats"),
     path("admin/analytics/", AdminPlatformAnalyticsView.as_view(), name="admin-analytics"),
 

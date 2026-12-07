@@ -19,6 +19,58 @@ class AdminUserListSerializer(serializers.ModelSerializer):
     assigned_tutor_name = serializers.CharField(source="assigned_tutor.full_name", read_only=True, default=None)
     assigned_tutor_id = serializers.CharField(source="assigned_tutor.id", read_only=True, default=None)
     assigned_tutor_phone = serializers.CharField(source="assigned_tutor.phone_number", read_only=True, default=None)
+    tuition_payment_status = serializers.SerializerMethodField()
+    tuition_payment_method = serializers.SerializerMethodField()
+    tuition_payment_reference = serializers.SerializerMethodField()
+    tuition_updated_at = serializers.SerializerMethodField()
+    reserved_cohort_name = serializers.SerializerMethodField()
+    reservation_expires_at = serializers.SerializerMethodField()
+
+    def _get_profile(self, obj):
+        if not hasattr(obj, "_admin_cached_profile"):
+            from apps.accounts.models import StudentProfile
+            obj._admin_cached_profile = (
+                StudentProfile.objects.select_related("reserved_cohort")
+                .filter(user=obj)
+                .first()
+            )
+        return obj._admin_cached_profile
+
+    def get_tuition_payment_status(self, obj):
+        if obj.role != UserRole.STUDENT:
+            return None
+        profile = self._get_profile(obj)
+        return profile.tuition_payment_status if profile else "UNPAID"
+
+    def get_tuition_payment_method(self, obj):
+        if obj.role != UserRole.STUDENT:
+            return None
+        profile = self._get_profile(obj)
+        return profile.tuition_payment_method if profile else None
+
+    def get_tuition_payment_reference(self, obj):
+        if obj.role != UserRole.STUDENT:
+            return ""
+        profile = self._get_profile(obj)
+        return (profile.tuition_payment_reference or "") if profile else ""
+
+    def get_tuition_updated_at(self, obj):
+        if obj.role != UserRole.STUDENT:
+            return None
+        profile = self._get_profile(obj)
+        return profile.tuition_updated_at.isoformat() if (profile and profile.tuition_updated_at) else None
+
+    def get_reserved_cohort_name(self, obj):
+        if obj.role != UserRole.STUDENT:
+            return None
+        profile = self._get_profile(obj)
+        return profile.reserved_cohort.name if (profile and profile.reserved_cohort_id and profile.reserved_cohort) else None
+
+    def get_reservation_expires_at(self, obj):
+        if obj.role != UserRole.STUDENT:
+            return None
+        profile = self._get_profile(obj)
+        return profile.reservation_expires_at.isoformat() if (profile and profile.reservation_expires_at) else None
 
     def get_cohort_name(self, obj):
         try:
@@ -46,6 +98,12 @@ class AdminUserListSerializer(serializers.ModelSerializer):
             "student_id",
             "cohort_name",
             "cohort_id",
+            "reserved_cohort_name",
+            "reservation_expires_at",
+            "tuition_payment_status",
+            "tuition_payment_method",
+            "tuition_payment_reference",
+            "tuition_updated_at",
             "assigned_tutor_name",
             "assigned_tutor_id",
             "assigned_tutor_phone",
