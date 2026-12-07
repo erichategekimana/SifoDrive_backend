@@ -218,6 +218,15 @@ class TutorCohortActivitySubmissionsListView(SuccessResponseMixin, APIView):
         except CohortActivity.DoesNotExist:
             raise NotFound("Activity not found.")
 
+        if user.role == UserRole.STUDENT:
+            today = timezone.now().date()
+            if not cohort.students.filter(id=user.id).exists():
+                raise PermissionDenied("You are not enrolled in this cohort.")
+            if cohort.start_date and cohort.start_date > today:
+                raise PermissionDenied("Cannot submit before your cohort starts.")
+            if cohort.end_date and cohort.end_date < today:
+                raise PermissionDenied("Cannot submit: your cohort has ended.")
+
         submissions = activity.submissions.filter(is_deleted=False).select_related("student")
         serializer = StudentActivitySubmissionSerializer(submissions, many=True, context={"request": request})
         return self.success_response(data=serializer.data)
@@ -308,7 +317,11 @@ class StudentCohortActivitiesListView(SuccessResponseMixin, APIView):
             if user.role in (UserRole.SYSTEM_ADMIN, UserRole.TRAINING_ADMIN) or user.is_superuser:
                 cohort_qs = Cohort.objects.all()
             else:
-                cohort_qs = user.enrolled_cohorts.filter(is_active=True)
+                from django.db.models import Q
+                today = timezone.now().date()
+                cohort_qs = user.enrolled_cohorts.filter(is_active=True).filter(
+                    Q(start_date__isnull=True) | Q(start_date__lte=today)
+                )
                 if not cohort_qs.exists():
                     return self.success_response(data=[])
 
@@ -375,6 +388,15 @@ class StudentCohortActivitySubmitView(SuccessResponseMixin, APIView):
             activity = CohortActivity.objects.get(id=activity_id, cohort=cohort, is_deleted=False)
         except CohortActivity.DoesNotExist:
             raise NotFound("Activity not found.")
+
+        if user.role == UserRole.STUDENT:
+            today = timezone.now().date()
+            if not cohort.students.filter(id=user.id).exists():
+                raise PermissionDenied("You are not enrolled in this cohort.")
+            if cohort.start_date and cohort.start_date > today:
+                raise PermissionDenied("Cannot submit before your cohort starts.")
+            if cohort.end_date and cohort.end_date < today:
+                raise PermissionDenied("Cannot submit: your cohort has ended.")
 
         submission_text = (
             request.data.get("submission_text")

@@ -26,6 +26,18 @@ from apps.lms.serializers.group_serializers import (
 )
 
 
+def _is_group_staff(user) -> bool:
+    return bool(
+        user
+        and user.is_authenticated
+        and (
+            getattr(user, "is_superuser", False)
+            or getattr(user, "role", None)
+            in ("TUTOR", "SYSTEM_ADMIN", "TRAINING_ADMIN", "BRANCH_ADMIN", "STAFF")
+        )
+    )
+
+
 class CourseRosterView(SuccessResponseMixin, APIView):
     """
     GET /api/v1/lms/courses/<course_id>/roster/
@@ -35,19 +47,38 @@ class CourseRosterView(SuccessResponseMixin, APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, course_id, *args, **kwargs):
+        from django.utils import timezone
+        from apps.accounts.constants import UserRole
+
         course = get_object_or_404(Course, id=course_id, is_deleted=False)
+        user = request.user
 
-        # 1. Fetch instructors: Only tutors (exclude system/training admins)
-        instructor_qs = User.objects.filter(
-            role="TUTOR",
-            is_active=True,
-        ).order_by("first_name", "last_name")
-
-        # 2. Fetch students: Active enrolled students
-        student_qs = User.objects.filter(
-            role="STUDENT",
-            is_active=True,
-        ).order_by("first_name", "last_name")
+        if user.role == UserRole.STUDENT:
+            today = timezone.now().date()
+            my_cohorts = user.enrolled_cohorts.filter(is_active=True).filter(
+                Q(start_date__isnull=True) | Q(start_date__lte=today)
+            )
+            if not my_cohorts.exists():
+                return self.success_response(data=[])
+            instructor_qs = User.objects.filter(
+                role="TUTOR",
+                is_active=True,
+                assigned_cohorts__in=my_cohorts,
+            ).distinct().order_by("first_name", "last_name")
+            student_qs = User.objects.filter(
+                role="STUDENT",
+                is_active=True,
+                enrolled_cohorts__in=my_cohorts,
+            ).distinct().order_by("first_name", "last_name")
+        else:
+            instructor_qs = User.objects.filter(
+                role="TUTOR",
+                is_active=True,
+            ).order_by("first_name", "last_name")
+            student_qs = User.objects.filter(
+                role="STUDENT",
+                is_active=True,
+            ).order_by("first_name", "last_name")
 
         # Combine instructors first, then students
         users = list(instructor_qs[:50]) + list(student_qs[:200])
@@ -67,7 +98,13 @@ class CourseGroupListCreateView(SuccessResponseMixin, APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, course_id, *args, **kwargs):
+        from apps.accounts.constants import UserRole
+        from apps.lms.services import ContentGateService
+
         course = get_object_or_404(Course, id=course_id, is_deleted=False)
+        if request.user.role == UserRole.STUDENT:
+            if not ContentGateService.get_visible_courses(request.user).filter(pk=course.pk).exists():
+                return self.success_response(data=[])
 
         groups = (
             CourseGroup.objects.filter(course=course, is_deleted=False)
@@ -77,40 +114,22 @@ class CourseGroupListCreateView(SuccessResponseMixin, APIView):
             .order_by("-latest_activity")
         )
 
-        # Auto-seed standard groups if course has none yet
-        if not groups.exists():
-            default_tutor = User.objects.filter(role="TUTOR", is_active=True).first() or request.user
-            g1 = CourseGroup.objects.create(
-                course=course,
-                created_by=default_tutor,
-                name=f"{course.title} - Main Study Group",
-                description="Official peer learning circle and discussion group for this course.",
-                category="General",
-            )
-            g1.members.add(request.user)
-            if default_tutor != request.user:
-                g1.members.add(default_tutor)
-
-            # Initial welcome message
-            CourseGroupMessage.objects.create(
-                group=g1,
-                sender=default_tutor,
-                content=f"Welcome everyone to the {course.title} study group! Feel free to ask questions and share study tips here.",
-            )
-
-            groups = (
-                CourseGroup.objects.filter(course=course, is_deleted=False)
-                .select_related("created_by", "course")
-                .prefetch_related("members")
-                .annotate(latest_activity=Coalesce(Max("messages__created_at"), "created_at"))
-                .order_by("-latest_activity")
-            )
+        # Students only see groups they are a member of (or created)
+        if not _is_group_staff(request.user):
+            groups = groups.filter(Q(members=request.user) | Q(created_by=request.user)).distinct()
 
         serializer = CourseGroupListSerializer(groups, many=True, context={"request": request})
         return self.success_response(data=serializer.data)
 
     def post(self, request, course_id, *args, **kwargs):
+        from rest_framework.exceptions import PermissionDenied
+        from apps.accounts.constants import UserRole
+        from apps.lms.services import ContentGateService
+
         course = get_object_or_404(Course, id=course_id, is_deleted=False)
+        if request.user.role == UserRole.STUDENT:
+            if not ContentGateService.get_visible_courses(request.user).filter(pk=course.pk).exists():
+                raise PermissionDenied("You must be enrolled in an active cohort to create study groups.")
 
         serializer = CourseGroupCreateSerializer(data=request.data)
         if not serializer.is_valid():
@@ -158,6 +177,15 @@ class CourseGroupDetailView(SuccessResponseMixin, APIView):
             id=group_id,
             is_deleted=False,
         )
+
+        if not _is_group_staff(request.user):
+            is_member = group.members.filter(id=request.user.id).exists() or group.created_by_id == request.user.id
+            if not is_member:
+                return self.error_response(
+                    code="PERMISSION_DENIED",
+                    message="You can only view study groups you are a member of.",
+                    status_code=status.HTTP_403_FORBIDDEN,
+                )
 
         serializer = CourseGroupDetailSerializer(group, context={"request": request})
         return self.success_response(data=serializer.data)
@@ -247,11 +275,19 @@ class CourseGroupMemberManageView(SuccessResponseMixin, APIView):
         if single_user_id:
             user_ids.append(single_user_id)
 
-        target_users = list(User.objects.filter(id__in=user_ids, is_active=True))
+        target_qs = User.objects.filter(id__in=user_ids, is_active=True)
+        # Students can only add classmates (or tutors) from their own cohort(s)
+        if not is_tutor_or_admin:
+            my_cohorts = user.enrolled_cohorts.filter(is_active=True)
+            target_qs = target_qs.filter(
+                Q(enrolled_cohorts__in=my_cohorts) | Q(assigned_cohorts__in=my_cohorts)
+            ).distinct()
+
+        target_users = list(target_qs)
         if not target_users:
             return self.error_response(
                 code="NOT_FOUND",
-                message="No valid users found to add.",
+                message="No eligible cohort members found to add.",
                 status_code=status.HTTP_404_NOT_FOUND,
             )
 
@@ -334,6 +370,12 @@ class CourseGroupJoinToggleView(SuccessResponseMixin, APIView):
             is_member = False
             msg = "You have left the group."
         else:
+            if not _is_group_staff(user):
+                return self.error_response(
+                    code="PERMISSION_DENIED",
+                    message="You can only join a study group when added by an instructor or group member.",
+                    status_code=status.HTTP_403_FORBIDDEN,
+                )
             group.members.add(user)
             is_member = True
             msg = "You have joined the group."
@@ -370,9 +412,14 @@ class CourseGroupMessageCreateView(SuccessResponseMixin, APIView):
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Ensure sender is a member of the group
-        if not group.members.filter(id=request.user.id).exists():
-            group.members.add(request.user)
+        # Only group members or staff/tutors can post messages
+        is_member = group.members.filter(id=request.user.id).exists() or group.created_by_id == request.user.id
+        if not is_member and not _is_group_staff(request.user):
+            return self.error_response(
+                code="PERMISSION_DENIED",
+                message="You must be a member of this study group to send messages.",
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
 
         message = CourseGroupMessage.objects.create(
             group=group,
@@ -408,26 +455,6 @@ class AllCourseGroupsListView(SuccessResponseMixin, APIView):
         user = request.user
         visible_courses = ContentGateService.get_visible_courses(user)
 
-        # Seed standard groups for visible courses if empty so students have spaces to collaborate
-        for course in visible_courses[:5]:
-            if not CourseGroup.objects.filter(course=course, is_deleted=False).exists():
-                default_tutor = User.objects.filter(role="TUTOR", is_active=True).first() or user
-                g1 = CourseGroup.objects.create(
-                    course=course,
-                    created_by=default_tutor,
-                    name=f"{course.title} - Main Study Circle",
-                    description=f"Official peer study circle and discussion group for {course.title}.",
-                    category="General",
-                )
-                g1.members.add(user)
-                if default_tutor != user:
-                    g1.members.add(default_tutor)
-                CourseGroupMessage.objects.create(
-                    group=g1,
-                    sender=default_tutor,
-                    content=f"Welcome everyone to the {course.title} study circle! Feel free to ask questions and share study tips here.",
-                )
-
         groups = (
             CourseGroup.objects.filter(course__in=visible_courses, is_deleted=False)
             .select_related("created_by", "course")
@@ -435,6 +462,10 @@ class AllCourseGroupsListView(SuccessResponseMixin, APIView):
             .annotate(latest_activity=Coalesce(Max("messages__created_at"), "created_at"))
             .order_by("-latest_activity")
         )
+
+        # Students only see groups they are a member of (or created)
+        if not _is_group_staff(user):
+            groups = groups.filter(Q(members=user) | Q(created_by=user))
 
         course_id = request.query_params.get("course_id")
         if course_id:

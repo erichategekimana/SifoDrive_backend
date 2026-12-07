@@ -461,15 +461,27 @@ class QuizSubmitView(SuccessResponseMixin, APIView):
 
         user = request.user
         if not _is_admin(user) and user.role in (UserRole.STUDENT, UserRole.GUEST):
+            from django.db.models import Q
             from django.utils import timezone
             now = timezone.now()
+            today = now.date()
             effective_open = quiz.open_date
+            effective_close = quiz.closing_date
 
-            enrolled_cohorts = user.enrolled_cohorts.filter(is_active=True)
-            if not enrolled_cohorts.exists():
-                enrolled_cohorts = user.enrolled_cohorts.all()
-            if enrolled_cohorts.exists():
-                enrolled_cohort_ids = list(enrolled_cohorts.values_list("id", flat=True))
+            if user.role == UserRole.STUDENT:
+                started_cohorts = user.enrolled_cohorts.filter(is_active=True).filter(
+                    Q(start_date__isnull=True) | Q(start_date__lte=today)
+                )
+                if not started_cohorts.exists():
+                    raise PermissionDenied("You must be enrolled in a started cohort to submit quizzes.")
+
+                active_cohorts = started_cohorts.filter(
+                    Q(end_date__isnull=True) | Q(end_date__gte=today)
+                )
+                if not active_cohorts.exists():
+                    raise PermissionDenied("Cannot submit: your cohort has ended.")
+
+                enrolled_cohort_ids = list(active_cohorts.values_list("id", flat=True))
                 schedules = CohortQuizSchedule.objects.filter(
                     cohort_id__in=enrolled_cohort_ids,
                     quiz=quiz,
@@ -477,13 +489,21 @@ class QuizSubmitView(SuccessResponseMixin, APIView):
                 sch = schedules.filter(is_published=True, is_locked=False).first()
                 if not sch and quiz.allow_tutor_scheduling:
                     raise PermissionDenied("Cannot submit: This quiz is currently locked by your instructor.")
-                if sch and sch.open_date:
+                if sch:
                     effective_open = sch.open_date
+                    effective_close = sch.extended_deadline or sch.closing_date or (
+                        None if sch.allow_late_submissions else sch.due_date
+                    )
 
             if effective_open and effective_open > now:
                 formatted_date = effective_open.strftime("%Y-%m-%d %H:%M")
                 raise PermissionDenied(
                     f"This quiz is scheduled to open on {formatted_date}. You cannot take or submit this quiz before its open date."
+                )
+
+            if effective_close and effective_close < now:
+                raise PermissionDenied(
+                    "This quiz is closed and no longer accepts submissions."
                 )
 
         # Check attempts limit

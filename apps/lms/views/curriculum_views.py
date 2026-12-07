@@ -259,6 +259,9 @@ class CourseDetailView(SuccessResponseMixin, generics.RetrieveAPIView):
                 raise NotFound("Course not found.")
             if course.curriculum and not course.curriculum.is_published:
                 raise NotFound("Course not found.")
+            if self.request.user.role == UserRole.STUDENT:
+                if not ContentGateService.get_visible_courses(self.request.user).filter(pk=course.pk).exists():
+                    raise PermissionDenied("You do not have active cohort access to this course.")
         return course
 
     def retrieve(self, request, *args, **kwargs):

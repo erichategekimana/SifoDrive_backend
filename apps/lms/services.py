@@ -145,7 +145,13 @@ class ContentGateService:
             ).distinct()
 
         if user.role == UserRole.STUDENT:
-            cohorts = user.enrolled_cohorts.filter(is_active=True)
+            from django.db.models import Q
+            from django.utils import timezone
+
+            today = timezone.now().date()
+            cohorts = user.enrolled_cohorts.filter(is_active=True).filter(
+                Q(start_date__isnull=True) | Q(start_date__lte=today)
+            )
             if not cohorts.exists():
                 return Course.objects.none()
 

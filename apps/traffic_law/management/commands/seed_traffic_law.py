@@ -176,7 +176,7 @@ class Command(BaseCommand):
                 if not skip_images and signs_assets_dir.exists():
                     src_img = signs_assets_dir / img_name
                     dst_img = signs_media_dir / img_name
-                    if src_img.exists() and not dst_img.exists():
+                    if src_img.exists() and (force or not dst_img.exists() or src_img.stat().st_mtime > dst_img.stat().st_mtime):
                         shutil.copy2(src_img, dst_img)
 
                 sign_obj, _ = TrafficSign.objects.update_or_create(
@@ -220,7 +220,7 @@ class Command(BaseCommand):
                 if not skip_images and markings_assets_dir.exists():
                     src_img = markings_assets_dir / img_name
                     dst_img = markings_media_dir / img_name
-                    if src_img.exists() and not dst_img.exists():
+                    if src_img.exists() and (force or not dst_img.exists() or src_img.stat().st_mtime > dst_img.stat().st_mtime):
                         shutil.copy2(src_img, dst_img)
 
                 marking_obj, _ = RoadMarking.objects.update_or_create(

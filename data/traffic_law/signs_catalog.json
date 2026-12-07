@@ -8,10 +8,10 @@
     "description_rw": "Ahegereye ikoni ryateza ibyago ibumoso.",
     "description_fr": "Approche d'un virage dangereux à gauche.",
     "crop_box": [
-      130,
-      440,
-      240,
-      500
+      85,
+      370,
+      134,
+      412
     ],
     "image_filename": "sign_A_1a.png",
     "image_path": "signs/sign_A_1a.png"
@@ -25,10 +25,10 @@
     "description_rw": "Ahegereye ikoni ryateza ibyago iburyo.",
     "description_fr": "Approche d'un virage dangereux à droite.",
     "crop_box": [
-      130,
-      505,
-      240,
-      565
+      86,
+      420,
+      134,
+      459
     ],
     "image_filename": "sign_A_1b.png",
     "image_path": "signs/sign_A_1b.png"
@@ -41,10 +41,10 @@
     "name_fr": "Double virage ou succession de plus de deux virages, le premier à gauche",
     "description_rw": "Amakoni abiri cyangwa uruhererekane rw'amakoni arenga abiri irya mbere riri ibumoso.",
     "crop_box": [
-      130,
-      565,
-      240,
-      630
+      86,
+      468,
+      133,
+      507
     ],
     "image_filename": "sign_A_1c.png",
     "image_path": "signs/sign_A_1c.png"
@@ -57,10 +57,10 @@
     "name_fr": "Double virage ou succession de plus de deux virages, le premier à droite",
     "description_rw": "Amakoni abiri cyangwa uruhererekane rw'amakoni arenga abiri irya mbere riri iburyo.",
     "crop_box": [
-      130,
-      635,
-      240,
-      695
+      88,
+      520,
+      133,
+      558
     ],
     "image_filename": "sign_A_1d.png",
     "image_path": "signs/sign_A_1d.png"
@@ -73,10 +73,10 @@
     "name_fr": "Descente dangereuse",
     "description_rw": "Akamanuko gashobora gutera ibyago: Icyigereranyo gishobora kuzuzwa n'iyerekana ry'ingano ry'agacuri ku ijana.",
     "crop_box": [
-      130,
-      695,
-      240,
-      745
+      86,
+      558,
+      135,
+      596
     ],
     "image_filename": "sign_A_2.png",
     "image_path": "signs/sign_A_2.png"
@@ -89,10 +89,10 @@
     "name_fr": "Montée à forte inclination",
     "description_rw": "Akamanuko gashinze cyane: Icyigereranyo gishobora kuzuzwa n'iyerekana ry'agacuri ku ijana.",
     "crop_box": [
-      130,
-      745,
-      240,
-      795
+      87,
+      601,
+      128,
+      638
     ],
     "image_filename": "sign_A_3.png",
     "image_path": "signs/sign_A_3.png"
@@ -105,10 +105,10 @@
     "name_fr": "Retrécissement de la chaussée",
     "description_rw": "Ifungana ry'umuhanda impande zombi.",
     "crop_box": [
-      130,
-      795,
-      240,
-      840
+      89,
+      639,
+      128,
+      672
     ],
     "image_filename": "sign_A_4a.png",
     "image_path": "signs/sign_A_4a.png"
@@ -121,10 +121,10 @@
     "name_fr": "Retrécissement de la chaussée à gauche",
     "description_rw": "Retrécissement de la chaussée par empiètement de l'accotement situé à gauche de la chaussée.",
     "crop_box": [
-      130,
-      845,
-      240,
-      915
+      88,
+      688,
+      133,
+      728
     ],
     "image_filename": "sign_A_4b.png",
     "image_path": "signs/sign_A_4b.png"
@@ -137,10 +137,10 @@
     "name_fr": "Retrécissement de la chaussée à droite",
     "description_rw": "Ifungana ry'umuhanda (bitewe n'akayira gasatira umuhanda iburyo).",
     "crop_box": [
-      130,
-      915,
-      240,
-      985
+      89,
+      736,
+      137,
+      780
     ],
     "image_filename": "sign_A_4c.png",
     "image_path": "signs/sign_A_4c.png"
@@ -153,10 +153,10 @@
     "name_fr": "Débouché sur un quai ou une berge",
     "description_rw": "Uguhinguka kumwaro cyangwa ku nkombe cyangwa ahegereye icyome.",
     "crop_box": [
-      130,
-      100,
-      240,
-      180
+      83,
+      82,
+      124,
+      119
     ],
     "image_filename": "sign_A_5.png",
     "image_path": "signs/sign_A_5.png"
@@ -169,10 +169,10 @@
     "name_fr": "Profil irrégulier / Cassis ou dos-d'âne",
     "description_rw": "Ahegereye ibinogo, utununga cyangwa ahantu hameze nabi.",
     "crop_box": [
-      130,
-      185,
-      240,
-      275
+      78,
+      124,
+      126,
+      162
     ],
     "image_filename": "sign_A_6.png",
     "image_path": "signs/sign_A_6.png"
@@ -185,10 +185,10 @@
     "name_fr": "Chaussée glissante",
     "description_rw": "Ahegereye igice cy'umuhanda ushobora kuba unyerera.",
     "crop_box": [
-      130,
-      275,
-      240,
-      360
+      82,
+      169,
+      125,
+      200
     ],
     "image_filename": "sign_A_7.png",
     "image_path": "signs/sign_A_7.png"
@@ -201,10 +201,10 @@
     "name_fr": "Projection de gravillons",
     "description_rw": "Ahegereye igice cy'umuhanda aho utubuye dushobora gutaruka.",
     "crop_box": [
-      130,
-      360,
-      240,
-      440
+      76,
+      208,
+      121,
+      244
     ],
     "image_filename": "sign_A_8.png",
     "image_path": "signs/sign_A_8.png"
@@ -217,10 +217,10 @@
     "name_fr": "Chutes de pierres",
     "description_rw": "Ahegereye igice cy'umuhanda ahari ibyago byaterwa n'amabuye ahanuka cyangwa amabuye ari mu muhanda.",
     "crop_box": [
-      130,
-      445,
-      240,
-      530
+      77,
+      255,
+      121,
+      293
     ],
     "image_filename": "sign_A_9.png",
     "image_path": "signs/sign_A_9.png"
@@ -233,10 +233,10 @@
     "name_fr": "Passage pour piétons",
     "description_rw": "Iyerekana ry'akayira k'abanyamaguru.",
     "crop_box": [
-      130,
-      535,
-      240,
-      615
+      76,
+      299,
+      121,
+      333
     ],
     "image_filename": "sign_A_10.png",
     "image_path": "signs/sign_A_10.png"
@@ -249,10 +249,10 @@
     "name_fr": "Endroit fréquenté par les enfants",
     "description_rw": "Iyerekana ry'akayira k'abana, nk'igihe bavuye ku ishuri cyangwa ku kibuga cy'imikino.",
     "crop_box": [
-      130,
-      620,
-      240,
-      700
+      86,
+      338,
+      126,
+      376
     ],
     "image_filename": "sign_A_11.png",
     "image_path": "signs/sign_A_11.png"
@@ -265,10 +265,10 @@
     "name_fr": "Débouché de cyclistes",
     "description_rw": "Iyerekana ry'aho abanyamagare binjirira mu muhanda cyangwa bawambukiranya.",
     "crop_box": [
-      130,
-      705,
-      240,
-      785
+      80,
+      381,
+      126,
+      415
     ],
     "image_filename": "sign_A_12.png",
     "image_path": "signs/sign_A_12.png"
@@ -281,10 +281,10 @@
     "name_fr": "Passage d'animaux domestiques",
     "description_rw": "Iyerekana ry'igice cy'umuhanda gishobora kwambukiranywa ku buryo budasanzwe n'amatungo.",
     "crop_box": [
-      130,
-      790,
-      240,
-      865
+      86,
+      421,
+      126,
+      455
     ],
     "image_filename": "sign_A_13.png",
     "image_path": "signs/sign_A_13.png"
@@ -297,10 +297,10 @@
     "name_fr": "Passage d'animaux sauvages",
     "description_rw": "Iyerekana ry'igice cy'umuhanda gishobora kwambukiranywa ku buryo budasanzwe n'inyamaswa.",
     "crop_box": [
-      130,
-      870,
-      240,
-      945
+      85,
+      465,
+      131,
+      504
     ],
     "image_filename": "sign_A_14.png",
     "image_path": "signs/sign_A_14.png"
@@ -313,10 +313,10 @@
     "name_fr": "Travaux",
     "description_rw": "Ahegereye igice cy'umuhanda gikorerwamo imirimo.",
     "crop_box": [
-      130,
-      955,
-      240,
-      1035
+      75,
+      513,
+      124,
+      555
     ],
     "image_filename": "sign_A_15.png",
     "image_path": "signs/sign_A_15.png"
@@ -329,10 +329,10 @@
     "name_fr": "Signaux lumineux",
     "description_rw": "Uburyo bwo kugendera mu muhanda bugengwamo n'ikimenyetso cy'amatara y'amabara atatu.",
     "crop_box": [
-      130,
-      1045,
-      240,
-      1125
+      76,
+      563,
+      120,
+      598
     ],
     "image_filename": "sign_A_16.png",
     "image_path": "signs/sign_A_16.png"
@@ -345,10 +345,10 @@
     "name_fr": "Aérodrome / Passage d'avions",
     "description_rw": "Ahereye aho umuhanda ucibwa hejuru n'indege zaba igihe ziguruka cyangwa zigwa ku kibuga.",
     "crop_box": [
-      130,
-      1135,
-      240,
-      1215
+      74,
+      608,
+      124,
+      647
     ],
     "image_filename": "sign_A_17.png",
     "image_path": "signs/sign_A_17.png"
@@ -361,10 +361,10 @@
     "name_fr": "Vent latéral",
     "description_rw": "Ahegereye igice cy'umuhanda gihuhwamo kenshi n'inkubi y'umuyaga w'intambike.",
     "crop_box": [
-      130,
-      1225,
-      240,
-      1305
+      68,
+      655,
+      118,
+      695
     ],
     "image_filename": "sign_A_18.png",
     "image_path": "signs/sign_A_18.png"
@@ -377,10 +377,10 @@
     "name_fr": "Circulation dans les deux sens",
     "description_rw": "Ahegereye igice cy'umuhanda kibisikanirwamo by'agateganyo cyangwa buri gihe, kandi ubundi mugice kibanza hagendwaga mucyerekezo kimwe.",
     "crop_box": [
-      130,
-      1315,
-      240,
-      1400
+      67,
+      704,
+      111,
+      742
     ],
     "image_filename": "sign_A_19.png",
     "image_path": "signs/sign_A_19.png"
@@ -393,10 +393,10 @@
     "name_fr": "Croisement avec priorité à droite",
     "description_rw": "Inkomane, gutambuka mbere hakurikijwe amategeko rusange yo gutambuka mbere (gutambuka mbere kw'iburyo).",
     "crop_box": [
-      130,
-      85,
-      240,
-      165
+      78,
+      75,
+      123,
+      114
     ],
     "image_filename": "sign_A_20.png",
     "image_path": "signs/sign_A_20.png"
@@ -409,10 +409,10 @@
     "name_fr": "Intersection avec route sans priorité à gauche",
     "description_rw": "Gutambuka mbere hakurikijwe amategeko rusange yo gutambuka mbere.",
     "crop_box": [
-      130,
-      175,
-      240,
-      255
+      77,
+      126,
+      118,
+      161
     ],
     "image_filename": "sign_A_21a.png",
     "image_path": "signs/sign_A_21a.png"
@@ -425,10 +425,10 @@
     "name_fr": "Intersection avec route sans priorité à droite",
     "description_rw": "Gutambuka mbere hakurikijwe amategeko rusange yo gutambuka mbere.",
     "crop_box": [
-      130,
-      270,
-      240,
-      350
+      77,
+      174,
+      120,
+      213
     ],
     "image_filename": "sign_A_21b.png",
     "image_path": "signs/sign_A_21b.png"
@@ -441,10 +441,10 @@
     "name_fr": "Jonction avec une voie non prioritaire à gauche",
     "description_rw": "Gutambuka mbere hakurikijwe amategeko rusange.",
     "crop_box": [
-      130,
-      380,
-      240,
-      460
+      71,
+      229,
+      120,
+      269
     ],
     "image_filename": "sign_A_21c.png",
     "image_path": "signs/sign_A_21c.png"
@@ -457,10 +457,10 @@
     "name_fr": "Jonction avec une voie non prioritaire à droite",
     "description_rw": "Gutambuka mbere hakurikijwe amategeko rusange.",
     "crop_box": [
-      130,
-      480,
-      240,
-      560
+      77,
+      278,
+      118,
+      318
     ],
     "image_filename": "sign_A_21d.png",
     "image_path": "signs/sign_A_21d.png"
@@ -473,10 +473,10 @@
     "name_fr": "Intersection en T",
     "description_rw": "Inkomane aho umuhanda umwe ugana ibumoso n'iburyo, ariko umuhanda urimo utarenga iyo nkomane.",
     "crop_box": [
-      130,
-      590,
-      240,
-      675
+      76,
+      335,
+      119,
+      374
     ],
     "image_filename": "sign_A_21e.png",
     "image_path": "signs/sign_A_21e.png"
@@ -489,10 +489,10 @@
     "name_fr": "Intersection en Y",
     "description_rw": "Inkomane igizwe n'umuhanda usatuyemo imihanda ibiri itandukanye.",
     "crop_box": [
-      130,
-      680,
-      240,
-      765
+      78,
+      380,
+      126,
+      417
     ],
     "image_filename": "sign_A_21f.png",
     "image_path": "signs/sign_A_21f.png"
@@ -505,10 +505,10 @@
     "name_fr": "Cédez le passage (ancien signal)",
     "description_rw": "Kizasimburwa n'icyapa B.1.",
     "crop_box": [
-      130,
-      940,
-      230,
-      1030
+      68,
+      518,
+      108,
+      566
     ],
     "image_filename": "sign_A_23.png",
     "image_path": "signs/sign_A_23.png"
@@ -521,10 +521,10 @@
     "name_fr": "Signal avancé d'arrêt obligatoire (STOP)",
     "description_rw": "Akanya nyongera kari munsi y'ikimenyetso B.1 kerekana intera irimo icyapa cyo guhagarara akanya gato (STOP 200m).",
     "crop_box": [
-      130,
-      1045,
-      230,
-      1145
+      78,
+      578,
+      118,
+      619
     ],
     "image_filename": "sign_A_24.png",
     "image_path": "signs/sign_A_24.png"
@@ -537,10 +537,10 @@
     "name_fr": "Carrefour à sens giratoire",
     "description_rw": "Ahegereye inkomane banyuramo bategetswe kuzenguruka.",
     "crop_box": [
-      130,
-      1160,
-      240,
-      1260
+      70,
+      626,
+      114,
+      675
     ],
     "image_filename": "sign_A_25.png",
     "image_path": "signs/sign_A_25.png"
@@ -553,10 +553,10 @@
     "name_fr": "Passage à niveau avec barrières",
     "description_rw": "Kerekana inkomane n'umuhanda wa gariyamoshi, iyo nkomane ibambiye hose cyangwa mu cya kabiri cyayo.",
     "crop_box": [
-      130,
-      1270,
-      240,
-      1375
+      74,
+      686,
+      121,
+      720
     ],
     "image_filename": "sign_A_26.png",
     "image_path": "signs/sign_A_26.png"
@@ -569,10 +569,10 @@
     "name_fr": "Autre danger",
     "description_rw": "Ahegereye icyago kidasobanuye ukundi.",
     "crop_box": [
-      120,
-      480,
-      230,
-      560
+      66,
+      280,
+      125,
+      316
     ],
     "image_filename": "sign_A_29.png",
     "image_path": "signs/sign_A_29.png"
@@ -585,10 +585,10 @@
     "name_fr": "Cédez le passage",
     "description_rw": "Iki cyapa kigusaba gutanga inzira, gitegeka umuyobozi wese ugeze ku inkomane guha inzira ibinyabiziga mu muhanda yegera (Tanga inzira iburyo n'ibumoso).",
     "crop_box": [
-      120,
-      735,
-      225,
-      825
+      77,
+      428,
+      115,
+      469
     ],
     "image_filename": "sign_B_1.png",
     "image_path": "signs/sign_B_1.png"
@@ -601,10 +601,10 @@
     "name_fr": "Arrêt obligatoire (STOP)",
     "description_rw": "Gitegeka umuyobozi wese ugeze ku nkomane ahari ikimenyetso cyo guhagarara akanya gato mbere yo kwinjira mu nkomane no guha inzira ibindi binyabiziga bigenda mu muhanda yegera.",
     "crop_box": [
-      120,
-      830,
-      225,
-      925
+      70,
+      479,
+      115,
+      526
     ],
     "image_filename": "sign_B_2a.png",
     "image_path": "signs/sign_B_2a.png"
@@ -617,10 +617,10 @@
     "name_fr": "Route prioritaire",
     "description_rw": "Ikimenyetso cyashyizweho abagenda mu muhanda kibabwira ko mu nkomane z'uwo muhanda n'iyindi bagomba guha inzira abagenda muri uyu muhanda.",
     "crop_box": [
-      120,
-      1040,
-      225,
-      1140
+      78,
+      598,
+      118,
+      639
     ],
     "image_filename": "sign_B_3.png",
     "image_path": "signs/sign_B_3.png"
@@ -633,10 +633,10 @@
     "name_fr": "Fin de route prioritaire",
     "description_rw": "Ikimenyetso cyashyiriweho abagenda mu muhanda aho uwo muhanda ureka gutambukirwamo mbere y'iyindi.",
     "crop_box": [
-      120,
-      1150,
-      225,
-      1255
+      72,
+      653,
+      115,
+      695
     ],
     "image_filename": "sign_B_4.png",
     "image_path": "signs/sign_B_4.png"
@@ -649,10 +649,10 @@
     "name_fr": "Priorité à la circulation venant en sens inverse",
     "description_rw": "Birabujijwe ku muyobozi wese wegera umuhanda ufunganye kwinjira muri iyo mfungangwa bitadumye ibinyabiziga biturutse aho agana biharara.",
     "crop_box": [
-      120,
-      1270,
-      225,
-      1370
+      75,
+      709,
+      115,
+      748
     ],
     "image_filename": "sign_B_5.png",
     "image_path": "signs/sign_B_5.png"
@@ -665,10 +665,10 @@
     "name_fr": "Priorité par rapport à la circulation venant en sens inverse",
     "description_rw": "Ikimenyetso cyashiriweho umuyobozi agiye kwinjira mu mfungangwa kimwereka ko afite uburenganzira bwo gutambuka mbere y'ibinyabiziga biturutse aho ujya.",
     "crop_box": [
-      120,
-      130,
-      220,
-      235
+      70,
+      107,
+      104,
+      146
     ],
     "image_filename": "sign_B_6.png",
     "image_path": "signs/sign_B_6.png"
@@ -681,10 +681,10 @@
     "name_fr": "Accès interdit / Sens interdit",
     "description_rw": "Ntihanyurwa (nta kinyabiziga kihanyura).",
     "crop_box": [
-      115,
-      540,
-      220,
-      630
+      63,
+      323,
+      106,
+      362
     ],
     "image_filename": "sign_C_1.png",
     "image_path": "signs/sign_C_1.png"
@@ -697,10 +697,10 @@
     "name_fr": "Circulation interdite dans les deux sens",
     "description_rw": "Habujijwe kunyurwa n'ikinyabiziga icyo ari cyo cyose mu byerekezo byombi.",
     "crop_box": [
-      115,
-      635,
-      220,
-      725
+      62,
+      370,
+      104,
+      408
     ],
     "image_filename": "sign_C_2a.png",
     "image_path": "signs/sign_C_2a.png"
@@ -713,10 +713,10 @@
     "name_fr": "Accès interdit aux véhicules à moteur",
     "description_rw": "Ntihanyurwa n'ikinyabiziga icyo ari cyo cyose gifite moteri uretse amapikipiki adafite akanyamitende ko ku ruhande kimwe na za velomoteri.",
     "crop_box": [
-      115,
-      845,
-      220,
-      935
+      61,
+      487,
+      106,
+      534
     ],
     "image_filename": "sign_C_3a.png",
     "image_path": "signs/sign_C_3a.png"
@@ -729,10 +729,10 @@
     "name_fr": "Accès interdit aux motocyclettes",
     "description_rw": "Ntihanyurwa n'amapikipiki.",
     "crop_box": [
-      115,
-      940,
-      220,
-      1025
+      65,
+      553,
+      110,
+      598
     ],
     "image_filename": "sign_C_3b.png",
     "image_path": "signs/sign_C_3b.png"
@@ -745,10 +745,10 @@
     "name_fr": "Accès interdit aux cycles",
     "description_rw": "Ntihanyurwa n'ibinyamitende (amagare).",
     "crop_box": [
-      115,
-      1035,
-      220,
-      1120
+      68,
+      608,
+      109,
+      651
     ],
     "image_filename": "sign_C_3c.png",
     "image_path": "signs/sign_C_3c.png"
@@ -761,10 +761,10 @@
     "name_fr": "Accès interdit aux cyclomoteurs",
     "description_rw": "Ntihanyurwa na za velomoteri.",
     "crop_box": [
-      115,
-      1130,
-      220,
-      1215
+      72,
+      655,
+      107,
+      692
     ],
     "image_filename": "sign_C_3d.png",
     "image_path": "signs/sign_C_3d.png"
@@ -777,10 +777,10 @@
     "name_fr": "Accès interdit aux véhicules de transport de marchandises",
     "description_rw": "Ntihanyurwa n'ibinyabiziga bigenewe gutwara ibicuruzwa.",
     "crop_box": [
-      115,
-      1225,
-      220,
-      1315
+      71,
+      702,
+      111,
+      738
     ],
     "image_filename": "sign_C_3e.png",
     "image_path": "signs/sign_C_3e.png"
@@ -793,10 +793,10 @@
     "name_fr": "Demi-tour interdit",
     "description_rw": "Birabujijwe guhindukira (U-turn).",
     "crop_box": [
-      140,
-      205,
-      245,
-      290
+      90,
+      148,
+      134,
+      185
     ],
     "image_filename": "sign_C_12.png",
     "image_path": "signs/sign_C_12.png"
@@ -809,10 +809,10 @@
     "name_fr": "Interdiction de dépasser",
     "description_rw": "Birabujijwe kunyura ku binyabiziga byose uretse ibinyamitende.",
     "crop_box": [
-      140,
-      315,
-      245,
-      405
+      80,
+      212,
+      130,
+      261
     ],
     "image_filename": "sign_C_13a.png",
     "image_path": "signs/sign_C_13a.png"
@@ -825,10 +825,10 @@
     "name_fr": "Vitesse maximale autorisée",
     "description_rw": "Umuvuduko ntarengwa ugarukira ku werekanwa n'ikimenyetso (mu birometero ku isaha).",
     "crop_box": [
-      140,
-      560,
-      245,
-      650
+      80,
+      345,
+      124,
+      386
     ],
     "image_filename": "sign_C_14.png",
     "image_path": "signs/sign_C_14.png"
@@ -841,10 +841,10 @@
     "name_fr": "Usage d'avertisseur sonore interdit",
     "description_rw": "Birabujijwe kuvuza amahoni (keretse iyo ari ukwirinda impanuka).",
     "crop_box": [
-      140,
-      670,
-      245,
-      760
+      78,
+      396,
+      126,
+      444
     ],
     "image_filename": "sign_C_15.png",
     "image_path": "signs/sign_C_15.png"
@@ -857,10 +857,10 @@
     "name_fr": "Stationnement interdit",
     "description_rw": "Birabujijwe guhagarara umwanya munini (Stationnement interdit).",
     "crop_box": [
-      140,
-      1195,
-      245,
-      1285
+      82,
+      720,
+      123,
+      760
     ],
     "image_filename": "sign_C_18.png",
     "image_path": "signs/sign_C_18.png"
@@ -873,10 +873,10 @@
     "name_fr": "Arrêt et stationnement interdits",
     "description_rw": "Cyerekana kuva aho ikinyabiziga gitangira kubuzwa guhagarara umwanya muto kimwe no guhagarara umwanya munini.",
     "crop_box": [
-      175,
-      90,
-      280,
-      180
+      98,
+      82,
+      149,
+      132
     ],
     "image_filename": "sign_C_19.png",
     "image_path": "signs/sign_C_19.png"
@@ -889,10 +889,10 @@
     "name_fr": "Contournement obligatoire",
     "description_rw": "Ikimenyetso gishyirwa ku buhungiro cyangwa imbere y'inkomyi gitegeka buri kinyabiziga kunyura mu ruhande rw'ubuhungiro rw'inkomyi yerekanwe n'akaranga-yerekezo.",
     "crop_box": [
-      140,
-      130,
-      245,
-      220
+      80,
+      101,
+      133,
+      152
     ],
     "image_filename": "sign_D_2.png",
     "image_path": "signs/sign_D_2.png"
@@ -905,10 +905,10 @@
     "name_fr": "Sens giratoire obligatoire",
     "description_rw": "Gitegeka buri kinyabiziga gukurikiza amategeko agenga inkomane banyuramo bazengurutse (Rond-point).",
     "crop_box": [
-      140,
-      260,
-      245,
-      350
+      88,
+      182,
+      139,
+      232
     ],
     "image_filename": "sign_D_3.png",
     "image_path": "signs/sign_D_3.png"
@@ -921,10 +921,10 @@
     "name_fr": "Piste cyclable obligatoire",
     "description_rw": "Gitegeka buri kinyamitende cyangwa velomoteri kugendera mu nzira y'ibinyamitende.",
     "crop_box": [
-      140,
-      365,
+      87,
       245,
-      455
+      134,
+      290
     ],
     "image_filename": "sign_D_4.png",
     "image_path": "signs/sign_D_4.png"
@@ -937,10 +937,10 @@
     "name_fr": "Chemin obligatoire pour piétons",
     "description_rw": "Gitegeka abanyamaguru kunyura mu nzira iriho icyo cyapa.",
     "crop_box": [
-      140,
-      465,
-      245,
-      555
+      88,
+      293,
+      139,
+      342
     ],
     "image_filename": "sign_D_5.png",
     "image_path": "signs/sign_D_5.png"
@@ -953,10 +953,10 @@
     "name_fr": "Vitesse minimale obligatoire",
     "description_rw": "Kimenyesha ko ibinyabiziga biri mu nzira iriho icyo cyapa bigomba kugira umuvuduko nibura ungana n'uwerekanwe (mu birometero).",
     "crop_box": [
-      140,
-      775,
-      245,
-      870
+      95,
+      498,
+      142,
+      543
     ],
     "image_filename": "sign_D_8.png",
     "image_path": "signs/sign_D_8.png"
@@ -969,10 +969,10 @@
     "name_fr": "Passage pour piétons",
     "description_rw": "Cyerekana abanyamaguru n'abayobozi aho inzira y'abanyamaguru itangirira.",
     "crop_box": [
-      160,
-      560,
-      275,
-      670
+      95,
+      355,
+      155,
+      412
     ],
     "image_filename": "sign_E_11.png",
     "image_path": "signs/sign_E_11.png"
@@ -985,10 +985,10 @@
     "name_fr": "Hôpital",
     "description_rw": "Cyereka abayobozi b'ibinyabiziga ko bakwiye kwitonda iyo bageze hafi y'amavuriro cyane cyane bakirinda gutera urusaku bakoresheje amahoni.",
     "crop_box": [
+      97,
+      428,
       160,
-      680,
-      275,
-      790
+      486
     ],
     "image_filename": "sign_E_12.png",
     "image_path": "signs/sign_E_12.png"
@@ -1001,10 +1001,10 @@
     "name_fr": "Circulation à sens unique",
     "description_rw": "Iyo giteye ku buryo nyanguni ku murongo ugabanya umuhanda mo kabiri, cyemeza ko abagenzi banyura mu nzira y'icyerekezo kimwe.",
     "crop_box": [
-      160,
-      825,
-      275,
-      935
+      100,
+      511,
+      165,
+      554
     ],
     "image_filename": "sign_E_13a.png",
     "image_path": "signs/sign_E_13a.png"
@@ -1017,10 +1017,10 @@
     "name_fr": "Stationnement / Parking",
     "description_rw": "Cyerekana ahantu ibinyabiziga byagenewe guhagarara umwanya munini.",
     "crop_box": [
-      170,
-      715,
-      285,
-      825
+      104,
+      437,
+      169,
+      496
     ],
     "image_filename": "sign_E_20.png",
     "image_path": "signs/sign_E_20.png"
