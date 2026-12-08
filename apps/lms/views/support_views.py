@@ -1,6 +1,7 @@
 import logging
 from django.db.models import Q
 from rest_framework import generics, permissions, status
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -33,6 +34,7 @@ class HelpTicketListCreateView(SuccessResponseMixin, generics.ListCreateAPIView)
     POST /api/v1/lms/support/tickets/ — Submit a new help ticket to Tutor or Tech Team.
     """
     permission_classes = [permissions.IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
 
     def get_serializer_class(self):
         if self.request.method == "POST":
@@ -53,6 +55,13 @@ class HelpTicketListCreateView(SuccessResponseMixin, generics.ListCreateAPIView)
             # Tutors see tickets created by themselves or addressed to TUTOR or assigned to them
             return HelpTicket.objects.filter(
                 Q(user=user) | Q(recipient_role=TicketRecipientRole.TUTOR) | Q(assigned_to=user)
+            ).select_related("user", "assigned_to", "forwarded_by")
+        elif getattr(user, "role", "") == "FINANCE_OFFICER":
+            return HelpTicket.objects.filter(
+                Q(user=user)
+                | Q(recipient_role=TicketRecipientRole.FINANCE_TEAM)
+                | Q(category="ACCOUNT_BILLING")
+                | Q(assigned_to=user)
             ).select_related("user", "assigned_to", "forwarded_by")
         # Students and guests see their own tickets
         return HelpTicket.objects.filter(user=user).select_related("user", "assigned_to", "forwarded_by")
@@ -102,7 +111,7 @@ class HelpTicketDetailView(SuccessResponseMixin, generics.RetrieveUpdateAPIView)
             ticket.status = serializer.validated_data["status"]
             ticket.save(update_fields=["status"])
         return self.success_response(
-            data=HelpTicketSerializer(ticket).data,
+            data=HelpTicketSerializer(ticket, context={"request": request}).data,
             message="Ticket updated successfully.",
         )
 

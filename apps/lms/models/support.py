@@ -10,6 +10,7 @@ class TicketRecipientRole(models.TextChoices):
     TUTOR = "TUTOR", _("Tutor / Instructor")
     TECH_SUPPORT = "TECH_SUPPORT", _("Technical Support Team")
     TRAINING_ADMIN = "TRAINING_ADMIN", _("Training Administrator / Operations")
+    FINANCE_TEAM = "FINANCE_TEAM", _("Finance Team")
 
 
 class TicketCategory(models.TextChoices):
@@ -77,6 +78,12 @@ class HelpTicket(BaseModel):
     )
     message = models.TextField(
         _("Message / Details"),
+    )
+    attachment = models.FileField(
+        _("Attachment (PDF or Image)"),
+        upload_to="support/attachments/",
+        null=True,
+        blank=True,
     )
     priority = models.CharField(
         _("Priority"),

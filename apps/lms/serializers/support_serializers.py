@@ -1,3 +1,4 @@
+import os
 from rest_framework import serializers
 from apps.lms.models import (
     HelpTicket,
@@ -17,6 +18,12 @@ class HelpTicketSerializer(serializers.ModelSerializer):
     user_email = serializers.CharField(source="user.email", read_only=True)
     assigned_to_name = serializers.CharField(source="assigned_to.full_name", read_only=True, allow_null=True)
     forwarded_by_name = serializers.CharField(source="forwarded_by.full_name", read_only=True, allow_null=True)
+    attachment_name = serializers.SerializerMethodField()
+
+    def get_attachment_name(self, obj):
+        if obj.attachment and obj.attachment.name:
+            return os.path.basename(obj.attachment.name)
+        return None
 
     class Meta:
         model = HelpTicket
@@ -31,6 +38,8 @@ class HelpTicketSerializer(serializers.ModelSerializer):
             "category",
             "subject",
             "message",
+            "attachment",
+            "attachment_name",
             "priority",
             "status",
             "assigned_to",
@@ -73,6 +82,9 @@ class HelpTicketSerializer(serializers.ModelSerializer):
 
 
 class HelpTicketCreateSerializer(serializers.ModelSerializer):
+    ALLOWED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".webp"}
+    MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
+
     class Meta:
         model = HelpTicket
         fields = [
@@ -82,8 +94,21 @@ class HelpTicketCreateSerializer(serializers.ModelSerializer):
             "subject",
             "message",
             "priority",
+            "attachment",
         ]
         read_only_fields = ["id"]
+
+    def validate_attachment(self, file_obj):
+        if not file_obj:
+            return file_obj
+        ext = os.path.splitext(file_obj.name or "")[1].lower()
+        if ext not in self.ALLOWED_EXTENSIONS:
+            raise serializers.ValidationError(
+                "Only PDF and image files (.pdf, .png, .jpg, .jpeg, .webp) are allowed."
+            )
+        if file_obj.size > self.MAX_FILE_BYTES:
+            raise serializers.ValidationError("Attachment must be 10 MB or smaller.")
+        return file_obj
 
 
 class HelpTicketResolveSerializer(serializers.Serializer):
