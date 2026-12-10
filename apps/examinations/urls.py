@@ -35,6 +35,7 @@ from apps.examinations.views import (
     PublicExamPackagesView,
     PublicExamPaymentStatusView,
     PublicExamStartView,
+    StudentCertificateListView,
     StudentExamListView,
     StudentExamStartView,
 )
@@ -70,6 +71,7 @@ urlpatterns = [
     # ── Student Scheduled Examination Endpoints ─────────────────────────────
     path("student/exams/", StudentExamListView.as_view(), name="student_exams_list"),
     path("student/exams/<uuid:exam_id>/start/", StudentExamStartView.as_view(), name="student_exam_start"),
+    path("student/certificates/", StudentCertificateListView.as_view(), name="student_certificates_list"),
 
     # ── Candidate Active Session Execution & Proctoring (Shared) ───────────
     path("sessions/<uuid:session_id>/", CandidateSessionDetailView.as_view(), name="candidate_session_detail"),

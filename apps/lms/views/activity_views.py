@@ -57,14 +57,20 @@ class TutorCohortActivitiesListCreateView(SuccessResponseMixin, APIView):
     def get(self, request, cohort_id):
         cohort = _get_cohort_and_validate_tutor(cohort_id, request.user)
         course_id = request.query_params.get("course_id")
+        is_admin = (
+            request.user.is_superuser
+            or request.user.role in (UserRole.SYSTEM_ADMIN, UserRole.TRAINING_ADMIN)
+        )
         show_all = (
             request.query_params.get("all_cohorts") == "true"
-            or request.user.role in (UserRole.SYSTEM_ADMIN, UserRole.TRAINING_ADMIN)
+            or is_admin
         )
         if show_all and course_id:
             qs = CohortActivity.objects.filter(
                 course_id=course_id, is_deleted=False
             ).select_related("cohort", "course", "created_by")
+            if not is_admin:
+                qs = qs.filter(cohort__in=request.user.assigned_cohorts.all())
         else:
             qs = CohortActivity.objects.filter(
                 cohort=cohort, is_deleted=False
@@ -108,7 +114,10 @@ class TutorCohortActivitiesListCreateView(SuccessResponseMixin, APIView):
             if not cohorts_to_target:
                 cohorts_to_target = [cohort]
         elif target_type == "MULTIPLE_COHORTS" and target_cohort_ids:
-            found_cohorts = Cohort.objects.filter(id__in=target_cohort_ids, is_active=True)
+            if request.user.is_superuser or request.user.role in (UserRole.SYSTEM_ADMIN, UserRole.TRAINING_ADMIN):
+                found_cohorts = Cohort.objects.filter(id__in=target_cohort_ids, is_active=True)
+            else:
+                found_cohorts = request.user.assigned_cohorts.filter(id__in=target_cohort_ids, is_active=True)
             if found_cohorts.exists():
                 cohorts_to_target = list(found_cohorts)
 
@@ -182,7 +191,10 @@ class TutorCohortActivityDetailUpdateDeleteView(SuccessResponseMixin, APIView):
 
     def patch(self, request, cohort_id, activity_id):
         activity = self.get_object(cohort_id, activity_id, request.user)
-        serializer = CohortActivitySerializer(activity, data=request.data, partial=True)
+        req_data = request.data.copy() if hasattr(request.data, "copy") else dict(request.data)
+        # Prevent cross-cohort reassignment via PATCH
+        req_data.pop("cohort", None)
+        serializer = CohortActivitySerializer(activity, data=req_data, partial=True)
         serializer.is_valid(raise_exception=True)
         updated = serializer.save()
 
@@ -217,15 +229,6 @@ class TutorCohortActivitySubmissionsListView(SuccessResponseMixin, APIView):
             activity = CohortActivity.objects.get(id=activity_id, cohort=cohort, is_deleted=False)
         except CohortActivity.DoesNotExist:
             raise NotFound("Activity not found.")
-
-        if user.role == UserRole.STUDENT:
-            today = timezone.now().date()
-            if not cohort.students.filter(id=user.id).exists():
-                raise PermissionDenied("You are not enrolled in this cohort.")
-            if cohort.start_date and cohort.start_date > today:
-                raise PermissionDenied("Cannot submit before your cohort starts.")
-            if cohort.end_date and cohort.end_date < today:
-                raise PermissionDenied("Cannot submit: your cohort has ended.")
 
         submissions = activity.submissions.filter(is_deleted=False).select_related("student")
         serializer = StudentActivitySubmissionSerializer(submissions, many=True, context={"request": request})
@@ -345,22 +348,8 @@ class StudentCohortActivitiesListView(SuccessResponseMixin, APIView):
             sub = submissions.get(act.id)
             act_dict = CohortActivitySerializer(act, context={"request": request}).data
             if sub:
-                sub_data = StudentActivitySubmissionSerializer(sub, context={"request": request}).data
-                # Points are only available to the student once published by the tutor or set to immediate release,
-                # AND only after the open date and deadline have passed.
-                is_dates_pending = (
-                    (act.open_date and act.open_date > timezone.now()) or
-                    (act.due_date and act.due_date > timezone.now())
-                )
-                if user.role == UserRole.STUDENT and (
-                    is_dates_pending or not (act.grades_published or getattr(act, "release_grades_immediately", False))
-                ):
-                    sub_data["score"] = None
-                    sub_data["tutor_feedback"] = ""
-                    sub_data["is_score_published"] = False
-                else:
-                    sub_data["is_score_published"] = True
-                act_dict["submission"] = sub_data
+                # StudentActivitySubmissionSerializer handles redaction & is_score_published centrally
+                act_dict["submission"] = StudentActivitySubmissionSerializer(sub, context={"request": request}).data
             else:
                 act_dict["submission"] = None
             results.append(act_dict)

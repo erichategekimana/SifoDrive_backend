@@ -921,6 +921,17 @@ class CohortActivityService:
         if activity.due_date and activity.due_date < now and not activity.allow_late_submission:
             raise ValidationError("Submissions are closed. The due date has passed.")
 
+        if activity.grades_published:
+            raise ValidationError("Submissions are closed because grades have already been published.")
+
+        existing_sub = StudentActivitySubmission.objects.filter(
+            activity=activity,
+            student=student,
+            is_deleted=False,
+        ).first()
+        if existing_sub and existing_sub.status == StudentActivitySubmission.SubmissionStatus.GRADED:
+            raise ValidationError("This submission has already been graded and cannot be overwritten.")
+
         defaults = {
             "submission_text": submission_text,
             "submission_link": submission_link,
@@ -942,7 +953,12 @@ class CohortActivityService:
     @transaction.atomic
     def grade_submission(cls, submission, score, feedback="", tutor=None):
         from django.utils import timezone
+        from rest_framework.exceptions import ValidationError
         from .models import StudentActivitySubmission
+
+        max_points = submission.activity.total_points if submission.activity else 100
+        if score is None or score < 0 or score > max_points:
+            raise ValidationError(f"Score must be between 0 and {max_points}.")
 
         submission.score = score
         submission.tutor_feedback = feedback

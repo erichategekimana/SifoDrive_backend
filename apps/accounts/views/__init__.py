@@ -25,6 +25,9 @@ from apps.accounts.views.auth_views import (
     AcceptTermsOfServiceView,
     AcceptPrivacyPolicyView,
     PasswordChangeView,
+    PasswordResetRequestView,
+    PasswordResetVerifyView,
+    PasswordResetConfirmView,
     ActiveSessionsView,
 )
 
@@ -98,6 +101,11 @@ __all__ = [
     "OTPVerifyView",
     "AcceptTermsOfServiceView",
     "AcceptPrivacyPolicyView",
+    "PasswordChangeView",
+    "PasswordResetRequestView",
+    "PasswordResetVerifyView",
+    "PasswordResetConfirmView",
+    "ActiveSessionsView",
     # Profile & Student
     "UserProfileView",
     "StudentProfileView",

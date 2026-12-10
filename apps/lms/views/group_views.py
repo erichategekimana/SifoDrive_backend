@@ -70,7 +70,24 @@ class CourseRosterView(SuccessResponseMixin, APIView):
                 is_active=True,
                 enrolled_cohorts__in=my_cohorts,
             ).distinct().order_by("first_name", "last_name")
-        else:
+        elif request.user.role == UserRole.TUTOR and not (
+            request.user.is_superuser
+            or request.user.role in (UserRole.SYSTEM_ADMIN, UserRole.TRAINING_ADMIN)
+        ):
+            tutor_cohorts = request.user.assigned_cohorts.filter(is_active=True)
+            if not tutor_cohorts.exists():
+                return self.success_response(data=[])
+            instructor_qs = User.objects.filter(
+                role="TUTOR",
+                is_active=True,
+                assigned_cohorts__in=tutor_cohorts,
+            ).distinct().order_by("first_name", "last_name")
+            student_qs = User.objects.filter(
+                role="STUDENT",
+                is_active=True,
+                enrolled_cohorts__in=tutor_cohorts,
+            ).distinct().order_by("first_name", "last_name")
+        elif request.user.is_superuser or request.user.role in (UserRole.SYSTEM_ADMIN, UserRole.TRAINING_ADMIN):
             instructor_qs = User.objects.filter(
                 role="TUTOR",
                 is_active=True,
@@ -79,6 +96,8 @@ class CourseRosterView(SuccessResponseMixin, APIView):
                 role="STUDENT",
                 is_active=True,
             ).order_by("first_name", "last_name")
+        else:
+            return self.success_response(data=[])
 
         # Combine instructors first, then students
         users = list(instructor_qs[:50]) + list(student_qs[:200])

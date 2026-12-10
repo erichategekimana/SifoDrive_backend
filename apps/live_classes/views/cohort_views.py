@@ -89,6 +89,20 @@ class CohortDetailView(SuccessResponseMixin, generics.RetrieveUpdateDestroyAPIVi
 
     def get_object(self):
         obj = super().get_object()
+        user = self.request.user
+        is_admin = bool(
+            user.is_superuser
+            or user.role in (UserRole.SYSTEM_ADMIN, UserRole.TRAINING_ADMIN)
+        )
+        if not is_admin:
+            if user.role == UserRole.TUTOR:
+                if not obj.assigned_tutors.filter(id=user.id).exists():
+                    from rest_framework.exceptions import PermissionDenied
+                    raise PermissionDenied("You are not assigned to this cohort.")
+            elif user.role == UserRole.STUDENT:
+                if not obj.students.filter(id=user.id).exists():
+                    from rest_framework.exceptions import PermissionDenied
+                    raise PermissionDenied("You are not enrolled in this cohort.")
         obj.evaluate_status(save=True)
         return obj
 

@@ -15,8 +15,9 @@ Endpoints:
 
 import logging
 from django.db import models
+from django.utils import timezone
 from rest_framework import generics, permissions
-from rest_framework.exceptions import NotFound, PermissionDenied
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.views import APIView
 
 logger = logging.getLogger(__name__)
@@ -208,7 +209,8 @@ class QuizListCreateView(SuccessResponseMixin, generics.ListCreateAPIView):
             if quiz_ids:
                 for sub in (
                     QuizSubmission.objects.filter(student=user, quiz_id__in=quiz_ids)
-                    .order_by("submitted_at")
+                    .select_related("cohort", "quiz")
+                    .order_by("created_at")
                 ):
                     my_submissions_by_quiz[sub.quiz_id] = sub
 
@@ -408,9 +410,12 @@ class QuizPublishGradesView(SuccessResponseMixin, APIView):
         if cohort_id:
             try:
                 cohort = Cohort.objects.get(id=cohort_id)
+                if request.user.role == UserRole.TUTOR and not _is_admin(request.user):
+                    if not cohort.assigned_tutors.filter(id=request.user.id).exists():
+                        raise PermissionDenied("You are not assigned to this cohort.")
                 sched, _ = CohortQuizSchedule.objects.get_or_create(cohort=cohort, quiz=quiz)
                 effective_open = sched.open_date or quiz.open_date
-                effective_deadline = sched.deadline or quiz.deadline
+                effective_deadline = sched.extended_deadline or sched.deadline or quiz.deadline
                 _validate_quiz_dates(effective_open, effective_deadline, f"cohort '{cohort.name}'")
                 sched.grades_published = True
                 sched.save(update_fields=["grades_published", "updated_at"])
@@ -422,7 +427,7 @@ class QuizPublishGradesView(SuccessResponseMixin, APIView):
                 for c in tutor_cohorts:
                     sched, _ = CohortQuizSchedule.objects.get_or_create(cohort=c, quiz=quiz)
                     effective_open = sched.open_date or quiz.open_date
-                    effective_deadline = sched.deadline or quiz.deadline
+                    effective_deadline = sched.extended_deadline or sched.deadline or quiz.deadline
                     _validate_quiz_dates(effective_open, effective_deadline, f"cohort '{c.name}'")
                 for c in tutor_cohorts:
                     sched, _ = CohortQuizSchedule.objects.get_or_create(cohort=c, quiz=quiz)
@@ -432,7 +437,7 @@ class QuizPublishGradesView(SuccessResponseMixin, APIView):
                 _validate_quiz_dates(quiz.open_date, quiz.deadline)
                 for sched in CohortQuizSchedule.objects.filter(quiz=quiz):
                     effective_open = sched.open_date or quiz.open_date
-                    effective_deadline = sched.deadline or quiz.deadline
+                    effective_deadline = sched.extended_deadline or sched.deadline or quiz.deadline
                     _validate_quiz_dates(effective_open, effective_deadline, f"cohort '{sched.cohort.name}'")
                 CohortQuizSchedule.objects.filter(quiz=quiz).update(grades_published=True)
 
@@ -492,7 +497,7 @@ class QuizSubmitView(SuccessResponseMixin, APIView):
                 if sch:
                     effective_open = sch.open_date
                     effective_close = sch.extended_deadline or sch.closing_date or (
-                        None if sch.allow_late_submissions else sch.due_date
+                        None if sch.allow_late_submission else sch.deadline
                     )
 
             if effective_open and effective_open > now:
@@ -564,13 +569,25 @@ class QuizSubmitView(SuccessResponseMixin, APIView):
         percentage = round((earned_points / total_possible * 100), 1) if total_possible > 0 else 0.0
         is_passed = percentage >= quiz.passing_score
 
-        # Cohort linkage if available
+        # Cohort linkage — enforce enrollment for students; never allow attaching an arbitrary unenrolled cohort
         cohort = None
         cohort_id = request.data.get("cohort_id") or request.data.get("cohort")
-        if cohort_id and str(cohort_id) not in ("undefined", "null", ""):
+        if user.role == UserRole.STUDENT:
+            if cohort_id and str(cohort_id) not in ("undefined", "null", ""):
+                cohort = user.enrolled_cohorts.filter(id=cohort_id).first()
+            if not cohort:
+                matched_sch = CohortQuizSchedule.objects.filter(
+                    cohort__in=user.enrolled_cohorts.filter(is_active=True),
+                    quiz=quiz,
+                    is_published=True,
+                    is_locked=False,
+                ).select_related("cohort").first()
+                if matched_sch:
+                    cohort = matched_sch.cohort
+            if not cohort:
+                cohort = user.enrolled_cohorts.filter(is_active=True).first() or user.enrolled_cohorts.first()
+        elif cohort_id and str(cohort_id) not in ("undefined", "null", ""):
             cohort = Cohort.objects.filter(id=cohort_id, is_active=True).first() or Cohort.objects.filter(id=cohort_id).first()
-        if not cohort and hasattr(user, "enrolled_cohorts"):
-            cohort = user.enrolled_cohorts.filter(is_active=True).first() or user.enrolled_cohorts.first()
 
         is_auto_graded = bool(items or quiz.quiz_type == QuizType.LIVE_TIMED)
         auto_score = earned_points if is_auto_graded else None
@@ -620,7 +637,7 @@ class QuizSubmissionListView(SuccessResponseMixin, generics.ListAPIView):
 
         if user.role in (UserRole.STUDENT, UserRole.GUEST):
             qs = qs.filter(student=user)
-        else:
+        elif _is_admin(user):
             cohort_id = self.request.query_params.get("cohort_id")
             if cohort_id and str(cohort_id) not in ("undefined", "null", "all", ""):
                 try:
@@ -631,16 +648,34 @@ class QuizSubmissionListView(SuccessResponseMixin, generics.ListAPIView):
                     ).distinct()
                 except ValueError:
                     pass
-            elif user.role == UserRole.TUTOR and not (user.is_superuser or user.role in (UserRole.SYSTEM_ADMIN, UserRole.TRAINING_ADMIN)):
-                assigned_cohorts = user.assigned_cohorts.all()
-                if assigned_cohorts.exists():
+        elif user.role == UserRole.TUTOR:
+            assigned_cohorts = user.assigned_cohorts.all()
+            if not assigned_cohorts.exists():
+                qs = qs.filter(models.Q(student__assigned_tutor=user) | models.Q(quiz__created_by=user)).distinct()
+            else:
+                cohort_id = self.request.query_params.get("cohort_id")
+                if cohort_id and str(cohort_id) not in ("undefined", "null", "all", ""):
+                    try:
+                        import uuid
+                        uuid.UUID(str(cohort_id))
+                    except ValueError:
+                        return qs.none()
+                    if not assigned_cohorts.filter(id=cohort_id).exists():
+                        return qs.none()
+                    qs = qs.filter(
+                        models.Q(cohort_id=cohort_id) | models.Q(student__enrolled_cohorts__id=cohort_id)
+                    ).distinct()
+                else:
                     qs = qs.filter(
                         models.Q(cohort__in=assigned_cohorts)
                         | models.Q(student__enrolled_cohorts__in=assigned_cohorts)
+                        | models.Q(student__assigned_tutor=user)
                         | models.Q(quiz__created_by=user)
-                        | models.Q(cohort__isnull=True)
                     ).distinct()
+        else:
+            return qs.none()
 
+        if user.role not in (UserRole.STUDENT, UserRole.GUEST):
             flagged = self.request.query_params.get("is_flagged")
             if flagged is not None:
                 qs = qs.filter(is_flagged=(flagged.lower() in ("true", "1")))
@@ -670,8 +705,7 @@ class QuizSubmissionGradeView(SuccessResponseMixin, APIView):
             assigned_cohort_ids = set(user.assigned_cohorts.values_list("id", flat=True))
             student_cohort_ids = set(submission.student.enrolled_cohorts.values_list("id", flat=True))
             is_in_charge = bool(
-                not assigned_cohort_ids
-                or (submission.cohort_id and submission.cohort_id in assigned_cohort_ids)
+                (submission.cohort_id and submission.cohort_id in assigned_cohort_ids)
                 or (assigned_cohort_ids & student_cohort_ids)
                 or (submission.student.assigned_tutor_id == user.id)
                 or (submission.quiz.created_by_id == user.id)
@@ -683,12 +717,21 @@ class QuizSubmissionGradeView(SuccessResponseMixin, APIView):
         feedback = request.data.get("feedback", "")
         reason = request.data.get("reason", "")
 
-        from django.utils import timezone
         old_score = submission.score
         was_auto_graded = bool(submission.is_auto_graded or submission.quiz.quiz_type == QuizType.LIVE_TIMED)
 
         if score is not None:
-            new_score = int(score)
+            try:
+                new_score = int(round(float(score)))
+            except (TypeError, ValueError):
+                raise ValidationError("Score must be a valid number.")
+            effective_total = submission.total_score or submission.quiz.calculated_total_points or submission.quiz.total_score or 100
+            if submission.total_score <= 0:
+                submission.total_score = effective_total
+            if new_score < 0 or new_score > effective_total:
+                raise ValidationError(
+                    f"Score must be between 0 and {effective_total}."
+                )
             if was_auto_graded or submission.auto_score is not None or old_score != new_score:
                 submission.is_grade_overridden = True
                 submission.grade_overridden_by = user

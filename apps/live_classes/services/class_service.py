@@ -25,6 +25,20 @@ class LiveClassService:
     session lifecycle (scheduled -> in progress -> completed), and reminders.
     """
 
+    @staticmethod
+    def _validate_cohort_for_scheduling(cohort: Optional[Cohort]) -> None:
+        """Prevent scheduling or starting live sessions for ended cohorts."""
+        if not cohort:
+            return
+        from apps.live_classes.models.cohort import CohortStatus
+
+        cohort.evaluate_status(save=True)
+        today = date.today()
+        if cohort.status == CohortStatus.ENDED or (cohort.end_date and cohort.end_date < today):
+            raise ValidationError(
+                f"Cannot schedule or start live classes for ended cohort '{cohort.name}'."
+            )
+
     @classmethod
     @transaction.atomic
     def schedule_class(
@@ -49,6 +63,12 @@ class LiveClassService:
         """
         if start_time >= end_time:
             raise ValidationError("Start time must be strictly before end time.")
+
+        cls._validate_cohort_for_scheduling(cohort)
+        if cohort and cohort.end_date and scheduled_date > cohort.end_date:
+            raise ValidationError(
+                f"Class date ({scheduled_date}) cannot be after cohort end date ({cohort.end_date})."
+            )
 
         if tutor and tutor.role not in [UserRole.TUTOR, UserRole.TRAINING_ADMIN, UserRole.SYSTEM_ADMIN]:
             raise ValidationError("Assigned user must have Tutor or Admin role.")
@@ -137,6 +157,12 @@ class LiveClassService:
         if start_time and end_time and start_time >= end_time:
             raise ValidationError("Start time must be strictly before end time.")
 
+        cls._validate_cohort_for_scheduling(cohort)
+        if cohort and cohort.end_date and start_date > cohort.end_date:
+            raise ValidationError(
+                f"Schedule start date ({start_date}) cannot be after cohort end date ({cohort.end_date})."
+            )
+
         # Determine target weekdays (0=Mon ... 6=Sun)
         target_days = list(days_of_week or [])
         if day_of_week is not None and day_of_week not in target_days:
@@ -161,6 +187,10 @@ class LiveClassService:
             max_day = calendar.monthrange(year, month)[1]
             day = min(start_date.day, max_day)
             period_end_date = date(year, month, day)
+
+        # Never generate recurring sessions past the cohort's end_date
+        if cohort and cohort.end_date and period_end_date > cohort.end_date:
+            period_end_date = cohort.end_date
 
         if not google_meet_url:
             meet_slug = f"sifo-{title.lower()[:8].strip().replace(' ', '-')}-live"
@@ -335,6 +365,8 @@ class LiveClassService:
         """
         if live_class.status == LiveClassStatus.COMPLETED:
             raise ValidationError("This class has already ended.")
+
+        cls._validate_cohort_for_scheduling(live_class.cohort)
 
         live_class.start_session()
         logger.info("Live session started: %s (id=%s)", live_class.title, live_class.id)

@@ -36,7 +36,12 @@ class TutorService:
           - Average student progress rate
         """
         profile = cls.get_or_create_profile(user)
-        assigned_students_qs = user.tutoring_students.all().select_related("student_profile")
+        cohort_students = User.objects.filter(
+            enrolled_cohorts__in=user.assigned_cohorts.filter(is_active=True)
+        )
+        assigned_students_qs = (
+            user.tutoring_students.all() | cohort_students
+        ).distinct()
         total_students = assigned_students_qs.count()
         active_students = assigned_students_qs.filter(is_active=True).count()
 
@@ -83,7 +88,7 @@ class TutorService:
                 "exam_eligible": eligibility.get("eligible", False),
                 "attendance_rate": eligibility.get("criteria", {}).get("attendance_rate", 0),
                 "module_completion": eligibility.get("criteria", {}).get("module_completion", 0),
-                "profile_photo": student.profile_photo.url if student.profile_photo else None,
+                "profile_photo": s.profile_photo.url if s.profile_photo else None,
             })
         return results
 

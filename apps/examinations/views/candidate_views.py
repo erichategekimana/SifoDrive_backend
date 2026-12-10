@@ -13,11 +13,15 @@ from datetime import datetime, timedelta
 from typing import Any, Dict
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from django.utils.decorators import method_decorator
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.views import APIView
+
+from apps.core.permissions import HasAcceptedPrivacyPolicy, IsStudent, IsSystemAdmin
+from apps.examinations.models import ExamSession, ExamSessionStatus
 
 from apps.accounts.models.otp import OTPVerification
 from apps.core.utils import OTPUtils, normalize_phone_number
@@ -39,6 +43,33 @@ from apps.examinations.services import (
 )
 
 logger = logging.getLogger(__name__)
+
+STAFF_ROLES = ("SYSTEM_ADMIN", "ADMIN", "SUPERADMIN", "BOARD_REVIEWER", "HEAD_OF_TRAINING", "TRAINING_ADMIN")
+
+
+def _request_meta(request) -> Dict[str, str]:
+    """Client network/device context captured server-side for proctoring."""
+    forwarded = request.META.get("HTTP_X_FORWARDED_FOR", "")
+    ip = (forwarded.split(",")[0].strip() if forwarded else request.META.get("REMOTE_ADDR", "")) or ""
+    return {
+        "ip": ip,
+        "user_agent": request.META.get("HTTP_USER_AGENT", ""),
+        "device_fingerprint": request.META.get("HTTP_X_DEVICE_FINGERPRINT", ""),
+    }
+
+
+def _results_visible(session: Dict[str, Any], request=None) -> bool:
+    """
+    Score, pass/fail and the answer key are only revealed once the result is PUBLISHED
+    (public/guest exams publish instantly; student exams only after the full review pipeline).
+    Platform staff may always view them.
+    """
+    user = getattr(request, "user", None)
+    if user and user.is_authenticated and (
+        user.is_staff or getattr(user, "is_superuser", False) or getattr(user, "role", "") in STAFF_ROLES
+    ):
+        return True
+    return session.get("status") == ExamSessionStatus.PUBLISHED
 
 
 def _format_active_session(session: Dict[str, Any]) -> Dict[str, Any]:
@@ -120,9 +151,12 @@ def _format_active_session(session: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _format_results_session(session: Dict[str, Any]) -> Dict[str, Any]:
-    """Formats completed/graded exam session with full answer keys and rationale."""
-    session_questions = session.get("session_questions", [])
+def _format_results_session(session: Dict[str, Any], reveal: bool = True) -> Dict[str, Any]:
+    """
+    Formats a completed exam session. With ``reveal=False`` (result not yet published) the score,
+    pass/fail, answer key and explanations are withheld and only the review status is returned.
+    """
+    session_questions = session.get("session_questions", []) if reveal else []
     formatted_questions = []
 
     for q in session_questions:
@@ -164,7 +198,7 @@ def _format_results_session(session: Dict[str, Any]) -> Dict[str, Any]:
         if exam:
             exam_title = exam.get("title", exam_title)
 
-    cand_phone = str(session.get("student_id") or "")
+    cand_phone = str(session.get("candidate_phone") or session.get("student_id") or "")
     cand_name = session.get("student_name")
     if not cand_name or cand_name == "Candidate" or cand_name == cand_phone:
         cand_name = ExamCreditService.get_candidate_name(cand_phone) or "Candidate"
@@ -187,11 +221,12 @@ def _format_results_session(session: Dict[str, Any]) -> Dict[str, Any]:
         "started_at": session.get("started_at"),
         "submitted_at": session.get("submitted_at"),
         "duration_minutes": session.get("duration_minutes", 20),
-        "score": session.get("score"),
-        "total_questions": len(formatted_questions),
+        "score": session.get("score") if reveal else None,
+        "total_questions": session.get("total_questions", 20),
         "passing_score": session.get("passing_score", 12),
-        "passed": session.get("passed"),
+        "passed": session.get("passed") if reveal else None,
         "violation_count": session.get("violation_count", 0),
+        "results_available": reveal,
         "questions": formatted_questions,
     }
 
@@ -210,11 +245,13 @@ def _is_session_authorized(request, session: Dict[str, Any]) -> bool:
     user = request.user
     if user and user.is_authenticated:
         if user.is_staff or getattr(user, "is_superuser", False) or getattr(user, "role", "") in (
-            "SYSTEM_ADMIN", "ADMIN", "SUPERADMIN", "BOARD_REVIEWER", "HEAD_OF_TRAINING"
+            "SYSTEM_ADMIN", "ADMIN", "SUPERADMIN", "BOARD_REVIEWER", "HEAD_OF_TRAINING", "TRAINING_ADMIN"
         ):
             return True
         student_id = str(session.get("student_id") or "")
         if str(user.id) == student_id or getattr(user, "phone_number", None) == student_id:
+            return True
+        if session.get("user_id") and str(user.id) == str(session.get("user_id")):
             return True
 
     # Check for session token in headers, query params, or body
@@ -299,7 +336,7 @@ class StudentExamStartView(SuccessResponseMixin, APIView):
     Initiates or resumes a student's scheduled examination attempt.
     Enforces exactly 1 attempt per window policy.
     """
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsStudent, HasAcceptedPrivacyPolicy]
 
     def post(self, request, exam_id):
         serializer = StartStudentExamSerializer(data=request.data)
@@ -312,6 +349,20 @@ class StudentExamStartView(SuccessResponseMixin, APIView):
                 code="EXAM_NOT_FOUND",
                 message="Scheduled examination window not found.",
                 status_code=status.HTTP_404_NOT_FOUND,
+            )
+
+        if exam.get("exam_type") != "STUDENT" or not exam.get("is_published"):
+            return self.error_response(
+                code="EXAM_NOT_AVAILABLE",
+                message="This examination is not available.",
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
+        enrolled = {str(c.id) for c in request.user.enrolled_cohorts.all()}
+        if not enrolled or (exam.get("cohort_id") and str(exam["cohort_id"]) not in enrolled):
+            return self.error_response(
+                code="NOT_ENROLLED",
+                message="You are not enrolled for this examination.",
+                status_code=status.HTTP_403_FORBIDDEN,
             )
 
         student_id = str(request.user.id)
@@ -381,6 +432,7 @@ class StudentExamStartView(SuccessResponseMixin, APIView):
             exam_id=str(exam_id),
             track="STUDENT",
             duration_minutes=20,
+            request_meta=_request_meta(request),
         )
 
         # Record pre-flight selfie and diagnostics
@@ -448,9 +500,9 @@ class CandidateSessionDetailView(SuccessResponseMixin, APIView):
                 except Exception:
                     pass
 
-        is_review = request.query_params.get("review") == "true"
-        if is_review or session.get("score") is not None or session.get("status") in ("BOARD_REVIEW", "TRAINING_REVIEW", "SYSTEM_REVIEW", "APPROVED", "PUBLISHED", "REJECTED", "SUBMITTED", "EXPIRED"):
-            formatted = _format_results_session(session)
+        # An ACTIVE session never exposes results or the answer key, whatever the query string says.
+        if session.get("status") != ExamSessionStatus.ACTIVE:
+            formatted = _format_results_session(session, reveal=_results_visible(session, request))
         else:
             formatted = _format_active_session(session)
             if claimed_token:
@@ -546,7 +598,7 @@ class CandidateSessionProctorEventView(SuccessResponseMixin, APIView):
                 event_type=data["event_type"],
                 snapshot_image=data.get("snapshot_image", ""),
                 metadata=data.get("metadata", {}),
-                is_violation=data.get("is_violation", True),
+                request_meta=_request_meta(request),
             )
             return self.success_response(
                 data=event,
@@ -583,10 +635,11 @@ class CandidateSessionSubmitView(SuccessResponseMixin, APIView):
 
         try:
             graded = ExamEngineService.grade_session(str(session_id))
-            formatted = _format_results_session(graded)
+            formatted = _format_results_session(graded, reveal=_results_visible(graded, request))
             return self.success_response(
                 data=formatted,
-                message="Examination successfully submitted and graded.",
+                message="Examination successfully submitted." if not formatted["results_available"]
+                else "Examination successfully submitted and graded.",
             )
         except ValueError as err:
             return self.error_response(
@@ -616,7 +669,14 @@ class CandidateSessionResultsView(SuccessResponseMixin, APIView):
                 status_code=status.HTTP_401_UNAUTHORIZED,
             )
 
-        formatted = _format_results_session(session)
+        if session.get("status") in (ExamSessionStatus.ACTIVE, ExamSessionStatus.PENDING):
+            return self.error_response(
+                code="EXAM_IN_PROGRESS",
+                message="Results are not available while the examination is in progress.",
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
+
+        formatted = _format_results_session(session, reveal=_results_visible(session, request))
         return self.success_response(
             data=formatted,
             message="Examination results and answer review retrieved.",
@@ -631,6 +691,12 @@ class CandidateSessionResultsView(SuccessResponseMixin, APIView):
 class PublicExamPackagesView(SuccessResponseMixin, APIView):
     """Lists or updates available practice exam packages and pricing."""
     permission_classes = [AllowAny]
+
+    def get_permissions(self):
+        # Reading prices is public; changing them is System Admin only.
+        if self.request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            return [IsAuthenticated(), IsSystemAdmin()]
+        return super().get_permissions()
 
     def get(self, request):
         from apps.examinations.services.exam_service import ExamService
@@ -739,26 +805,25 @@ class PublicExamHistoryView(SuccessResponseMixin, APIView):
                 status_code=status.HTTP_401_UNAUTHORIZED,
             )
 
-        all_sessions = ExamEngineService.list_all_sessions()
-
-        user_id_str = str(request.user.id) if request.user and request.user.is_authenticated else None
-        candidate_sessions = []
-        for s in all_sessions:
-            s_student = ExamCreditService.normalize_identifier(str(s.get("student_id") or ""))
-            s_user = str(s.get("user_id") or "")
-            if s_student == clean_phone or (user_id_str and s_user == user_id_str):
-                candidate_sessions.append({
-                    "id": s.get("id"),
-                    "track": s.get("track", "PUBLIC"),
-                    "status": s.get("status"),
-                    "score": s.get("score"),
-                    "total_questions": s.get("total_questions", 20),
-                    "passing_score": s.get("passing_score", 12),
-                    "passed": s.get("passed", False),
-                    "started_at": s.get("started_at"),
-                    "submitted_at": s.get("submitted_at"),
-                    "duration_minutes": s.get("duration_minutes", 20),
-                })
+        query = Q(candidate_phone=clean_phone)
+        if request.user and request.user.is_authenticated:
+            query |= Q(student=request.user)
+        sessions = ExamSession.objects.filter(query, track__in=("PUBLIC", "GUEST")).order_by("-created_at")[:100]
+        candidate_sessions = [
+            {
+                "id": str(x.id),
+                "track": x.track,
+                "status": x.status,
+                "score": x.score if x.status == ExamSessionStatus.PUBLISHED else None,
+                "total_questions": x.total_questions,
+                "passing_score": x.passing_score,
+                "passed": x.passed if x.status == ExamSessionStatus.PUBLISHED else None,
+                "started_at": x.started_at.isoformat() if x.started_at else None,
+                "submitted_at": x.submitted_at.isoformat() if x.submitted_at else None,
+                "duration_minutes": x.duration_minutes,
+            }
+            for x in sessions
+        ]
 
         return self.success_response(
             data=candidate_sessions,
@@ -887,6 +952,7 @@ class PublicExamStartView(SuccessResponseMixin, APIView):
             track=track,
             duration_minutes=20,
             student_name=cand_name,
+            request_meta=_request_meta(request),
         )
 
         formatted = _format_active_session(session)

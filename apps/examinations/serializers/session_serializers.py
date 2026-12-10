@@ -10,46 +10,32 @@ from apps.examinations.serializers.certificate_serializers import CertificateSer
 
 
 class SessionQuestionDetailSerializer(serializers.ModelSerializer):
-    """Detailed review of a question in an exam session."""
+    """Detailed review of a question as it appeared in the session (frozen snapshot)."""
 
-    question_text = serializers.CharField(source="question.question_text", read_only=True)
-    question_text_kinyarwanda = serializers.CharField(source="question.question_text_kinyarwanda", read_only=True)
-    option_a = serializers.CharField(source="question.option_a", read_only=True)
-    option_b = serializers.CharField(source="question.option_b", read_only=True)
-    option_c = serializers.CharField(source="question.option_c", read_only=True)
-    option_d = serializers.CharField(source="question.option_d", read_only=True)
-    option_a_kinyarwanda = serializers.CharField(source="question.option_a_kinyarwanda", read_only=True)
-    option_b_kinyarwanda = serializers.CharField(source="question.option_b_kinyarwanda", read_only=True)
-    option_c_kinyarwanda = serializers.CharField(source="question.option_c_kinyarwanda", read_only=True)
-    option_d_kinyarwanda = serializers.CharField(source="question.option_d_kinyarwanda", read_only=True)
-    correct_option = serializers.CharField(source="question.correct_option", read_only=True)
-    explanation = serializers.CharField(source="question.explanation", read_only=True)
-    image = serializers.ImageField(source="question.image", read_only=True)
-    domain = serializers.CharField(source="question.domain", read_only=True)
+    FROZEN_FIELDS = (
+        "domain", "question_text", "question_text_kinyarwanda",
+        "option_a", "option_b", "option_c", "option_d",
+        "option_a_kinyarwanda", "option_b_kinyarwanda", "option_c_kinyarwanda", "option_d_kinyarwanda",
+        "explanation", "image",
+    )
+
+    def to_representation(self, instance):
+        frozen = instance.frozen_data or {}
+        data = {
+            "id": str(instance.id),
+            "sequence_number": instance.sequence_number,
+            "selected_option": instance.selected_option,
+            "correct_option": (frozen.get("correct_option") or "").strip().upper(),
+            "is_correct": instance.is_correct,
+            "answered_at": instance.answered_at.isoformat() if instance.answered_at else None,
+        }
+        for field in self.FROZEN_FIELDS:
+            data[field] = frozen.get(field, "" if field != "image" else None)
+        return data
 
     class Meta:
         model = SessionQuestion
-        fields = [
-            "id",
-            "sequence_number",
-            "selected_option",
-            "correct_option",
-            "is_correct",
-            "answered_at",
-            "domain",
-            "question_text",
-            "question_text_kinyarwanda",
-            "option_a",
-            "option_b",
-            "option_c",
-            "option_d",
-            "option_a_kinyarwanda",
-            "option_b_kinyarwanda",
-            "option_c_kinyarwanda",
-            "option_d_kinyarwanda",
-            "explanation",
-            "image",
-        ]
+        fields = ["id", "sequence_number", "selected_option", "is_correct", "answered_at"]
 
 
 class ProctoringEventSerializer(serializers.ModelSerializer):
@@ -71,9 +57,10 @@ class AdminExamSessionListSerializer(serializers.ModelSerializer):
     """Summary row for the administrative examinations table."""
 
     student_name = serializers.SerializerMethodField()
-    student_phone = serializers.CharField(source="student.phone_number", read_only=True)
-    student_role = serializers.CharField(source="student.role", read_only=True)
+    student_phone = serializers.SerializerMethodField()
+    student_role = serializers.SerializerMethodField()
     student_code = serializers.SerializerMethodField()
+    exam_title = serializers.SerializerMethodField()
     cohort_name = serializers.CharField(source="cohort.name", read_only=True, default=None)
     cohort_id = serializers.UUIDField(source="cohort.id", read_only=True, default=None)
     has_certificate = serializers.SerializerMethodField()
@@ -96,6 +83,8 @@ class AdminExamSessionListSerializer(serializers.ModelSerializer):
             "total_questions",
             "passed",
             "violation_count",
+            "integrity_score",
+            "exam_title",
             "submitted_at",
             "started_at",
             "approved_at",
@@ -108,13 +97,30 @@ class AdminExamSessionListSerializer(serializers.ModelSerializer):
         ]
 
     def get_student_name(self, obj: ExamSession) -> str:
-        return obj.student.get_full_name() or obj.student.phone_number
+        if obj.candidate_name:
+            return obj.candidate_name
+        if obj.student_id:
+            return obj.student.get_full_name() or obj.student.phone_number
+        return obj.candidate_phone or "Candidate"
+
+    def get_student_phone(self, obj: ExamSession) -> str:
+        return obj.candidate_phone or (obj.student.phone_number if obj.student_id else "")
+
+    def get_student_role(self, obj: ExamSession) -> str:
+        if obj.student_id:
+            return obj.student.role
+        return "GUEST"
 
     def get_student_code(self, obj: ExamSession) -> str:
-        return getattr(obj.student, "student_id", "") or obj.student.phone_number
+        if obj.student_id:
+            return getattr(obj.student, "student_id", "") or obj.student.phone_number
+        return obj.candidate_phone
+
+    def get_exam_title(self, obj: ExamSession) -> str:
+        return obj.exam.title if obj.exam_id else ""
 
     def get_has_certificate(self, obj: ExamSession) -> bool:
-        return hasattr(obj, "certificate") and obj.certificate is not None
+        return hasattr(obj, "certificate")
 
     def get_certificate_number(self, obj: ExamSession) -> str:
         if hasattr(obj, "certificate") and obj.certificate:
@@ -122,7 +128,7 @@ class AdminExamSessionListSerializer(serializers.ModelSerializer):
         return ""
 
     def get_current_reviewer_info(self, obj: ExamSession) -> dict:
-        if obj.status == ExamSessionStatus.BOARD_REVIEW:
+        if obj.status in (ExamSessionStatus.BOARD_REVIEW, ExamSessionStatus.FLAGGED):
             rev_name = obj.board_reviewer.get_full_name() if obj.board_reviewer else "Awaiting Board Reviewer"
             return {"stage": "BOARD_REVIEW", "reviewer_name": rev_name, "label": "Board Reviewer"}
         elif obj.status == ExamSessionStatus.TRAINING_REVIEW:
@@ -148,6 +154,17 @@ class AdminExamSessionDetailSerializer(AdminExamSessionListSerializer):
     training_admin_name = serializers.CharField(source="training_admin.get_full_name", read_only=True, default=None)
     approved_by_name = serializers.CharField(source="approved_by.get_full_name", read_only=True, default=None)
     published_by_name = serializers.CharField(source="published_by.get_full_name", read_only=True, default=None)
+    student_profile_photo = serializers.SerializerMethodField()
+
+    def get_student_profile_photo(self, obj: ExamSession):
+        if obj.student_id and getattr(obj.student, "profile_photo", None):
+            try:
+                url = obj.student.profile_photo.url
+                request = self.context.get("request")
+                return request.build_absolute_uri(url) if request else url
+            except Exception:
+                return None
+        return None
 
     class Meta(AdminExamSessionListSerializer.Meta):
         fields = AdminExamSessionListSerializer.Meta.fields + [
@@ -165,6 +182,13 @@ class AdminExamSessionDetailSerializer(AdminExamSessionListSerializer):
             "approved_by_name",
             "approval_notes",
             "published_by_name",
+            "identity_image",
+            "student_profile_photo",
+            "preflight_checks",
+            "device_fingerprint",
+            "ip_address",
+            "user_agent",
+            "last_heartbeat_at",
         ]
 
 
@@ -288,16 +312,16 @@ class RecordAnswerSerializer(serializers.Serializer):
 class ProctorEventInputSerializer(serializers.Serializer):
     """Payload to log a proctoring event or violation snapshot."""
 
+    # NOTE: ``is_violation`` is intentionally not accepted. The server derives it from the event type.
     event_type = serializers.CharField(max_length=64)
-    snapshot_image = serializers.CharField(required=False, allow_blank=True, default="")
+    snapshot_image = serializers.CharField(required=False, allow_blank=True, default="", max_length=1_000_000)
     metadata = serializers.DictField(required=False, default=dict)
-    is_violation = serializers.BooleanField(default=True)
 
 
 class StartStudentExamSerializer(serializers.Serializer):
     """Preflight diagnostic confirmation payload to launch student exam."""
 
-    selfie_image = serializers.CharField(required=False, allow_blank=True, default="")
+    selfie_image = serializers.CharField(required=False, allow_blank=True, default="", max_length=1_000_000)
     preflight_checks = serializers.DictField(required=False, default=dict)
 
 

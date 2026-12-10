@@ -78,6 +78,13 @@ class AttendanceService:
           - notes (optional str)
           - joined_at (optional datetime)
         """
+        from apps.accounts.constants import UserRole
+
+        cohort_student_ids = (
+            set(live_class.cohort.students.values_list("id", flat=True))
+            if live_class.cohort_id
+            else None
+        )
         updated_count = 0
         for item in records:
             student_id = item.get("student_id")
@@ -85,9 +92,18 @@ class AttendanceService:
                 continue
 
             try:
-                student = User.objects.get(id=student_id)
+                student = User.objects.get(id=student_id, role=UserRole.STUDENT)
             except User.DoesNotExist:
                 logger.warning("Student %s not found for attendance batch", student_id)
+                continue
+
+            if cohort_student_ids is not None and student.id not in cohort_student_ids:
+                logger.warning(
+                    "Skipping student %s not enrolled in cohort %s for class %s",
+                    student.id,
+                    live_class.cohort_id,
+                    live_class.id,
+                )
                 continue
 
             cls.record_attendance(

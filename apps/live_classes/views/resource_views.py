@@ -12,6 +12,7 @@ from apps.live_classes.serializers import (
     ClassResourceSerializer,
 )
 from apps.live_classes.services import LiveClassService
+from apps.live_classes.views.class_views import _assert_tutor_can_access_live_class
 
 
 class ClassResourceListCreateView(SuccessResponseMixin, generics.ListCreateAPIView):
@@ -31,6 +32,9 @@ class ClassResourceListCreateView(SuccessResponseMixin, generics.ListCreateAPIVi
         return ClassResourceSerializer
 
     def get_queryset(self):
+        live_class = LiveClass.objects.filter(pk=self.kwargs["pk"]).first()
+        if live_class:
+            _assert_tutor_can_access_live_class(self.request.user, live_class)
         return ClassResource.objects.filter(live_class_id=self.kwargs["pk"])
 
     def perform_create(self, serializer):
@@ -38,6 +42,8 @@ class ClassResourceListCreateView(SuccessResponseMixin, generics.ListCreateAPIVi
             live_class = LiveClass.objects.get(pk=self.kwargs["pk"])
         except LiveClass.DoesNotExist:
             raise ValidationError("Live class not found.")
+
+        _assert_tutor_can_access_live_class(self.request.user, live_class)
 
         resource = LiveClassService.add_resource(
             live_class=live_class,
@@ -54,4 +60,9 @@ class ClassResourceDetailView(SuccessResponseMixin, generics.DestroyAPIView):
     """DELETE: Remove an uploaded class resource (Tutor, Training Admin, Admin)."""
 
     permission_classes = [IsTutorOrTrainingAdmin]
-    queryset = ClassResource.objects.all()
+    queryset = ClassResource.objects.select_related("live_class", "live_class__cohort")
+
+    def get_object(self):
+        obj = super().get_object()
+        _assert_tutor_can_access_live_class(self.request.user, obj.live_class)
+        return obj

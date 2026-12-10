@@ -1,7 +1,8 @@
 """
 apps/examinations/services/engine_service.py
 ============================================
-Core domain logic for driving theory exam sessions.
+Core domain logic for driving theory exam sessions (PostgreSQL-backed).
+
 Guarantees:
   - 20 questions randomly sampled across official domains:
       Priority: 4, Signage: 4, Speed: 4, Legal: 3, Safety: 3, Parking: 2
@@ -9,9 +10,20 @@ Guarantees:
   - 1 point per question, passing mark: 12/20
   - Frozen question snapshot on every attempt (edits never alter past exams)
   - Auto-grading and score immutability (not even System Admin can edit)
-  - Student exams route to Board Review; Guest & Public exams route to instant results
+  - Student exams route to the Board \u2192 Training \u2192 System review pipeline;
+    Guest & Public exams are published instantly.
+  - Proctoring evidence is validated and stored server-side as files (never inside JSON);
+    violation flags and the integrity score are derived on the server, never trusted from the client.
+
+Public candidates may be anonymous (verified phone number only), so ``ExamSession.student``
+is nullable and ``candidate_phone`` identifies them.
+
+Sessions are exposed to views as plain dicts (``serialize_session``) so the candidate and admin
+formatters keep a stable contract.
 """
 
+import base64
+import binascii
 import json
 import logging
 import os
@@ -19,12 +31,15 @@ import random
 import uuid
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
+
 from django.conf import settings
+from django.core.files.base import ContentFile
 from django.db import transaction
+from django.db.models import F, Q
 from django.utils import timezone
 
-from apps.accounts.models import User
 from apps.examinations.models import (
+    Exam,
     ExamSession,
     ExamSessionStatus,
     ProctoringEvent,
@@ -35,7 +50,53 @@ from apps.lms.models import QuizDomain, QuizQuestion
 logger = logging.getLogger(__name__)
 
 PARSED_QUESTIONS_FILE = os.path.join(settings.BASE_DIR, "data", "parsed_questions.json")
-SESSIONS_BACKUP_FILE = os.path.join(settings.BASE_DIR, "data", "exam_sessions.json")
+
+PUBLIC_EXAM_ID = "e2222222-2222-4222-8222-222222222222"
+
+MAX_SNAPSHOT_BYTES = 700 * 1024          # a 640x480 JPEG is ~50-100 KB; reject anything abusive
+MAX_METADATA_CHARS = 2000
+MAX_EVENTS_PER_SESSION = 1500
+IMAGE_SIGNATURES = {
+    b"\xff\xd8\xff": "jpg",
+    b"\x89PNG\r\n\x1a\n": "png",
+}
+
+
+def _iso(value: Optional[datetime]) -> Optional[str]:
+    return value.isoformat() if value else None
+
+
+def _file_url(field) -> Optional[str]:
+    try:
+        return field.url if field else None
+    except ValueError:
+        return None
+
+
+def normalize_identifier(value: str) -> str:
+    return (value or "").strip().replace(" ", "").replace("-", "")
+
+
+def decode_image(data_uri: str) -> Optional[ContentFile]:
+    """
+    Validates and decodes a base64/data-URI image sent by the browser.
+    Only real JPEG/PNG bytes under MAX_SNAPSHOT_BYTES are accepted; anything else is dropped.
+    """
+    if not data_uri or not isinstance(data_uri, str):
+        return None
+    payload = data_uri.split(",", 1)[1] if data_uri.startswith("data:") and "," in data_uri else data_uri
+    if len(payload) > MAX_SNAPSHOT_BYTES * 4 // 3 + 16:
+        return None
+    try:
+        raw = base64.b64decode(payload, validate=False)
+    except (binascii.Error, ValueError):
+        return None
+    if not raw or len(raw) > MAX_SNAPSHOT_BYTES:
+        return None
+    for signature, ext in IMAGE_SIGNATURES.items():
+        if raw.startswith(signature):
+            return ContentFile(raw, name=f"{uuid.uuid4().hex}.{ext}")
+    return None
 
 
 class ExamEngineService:
@@ -59,6 +120,11 @@ class ExamEngineService:
     EXAM_SESSION_MAX_AGE = 60 * 60 * 24  # 24 hours valid
     EXAM_LAUNCH_SALT = "sifo-exam-launch-salt-v1"
     EXAM_LAUNCH_MAX_AGE = 60 * 5  # 5 minutes to claim launch URL
+
+    # Sessions in these states are "open": still being sat by the candidate.
+    OPEN_STATES = (ExamSessionStatus.ACTIVE, ExamSessionStatus.PENDING)
+
+    # ── Tokens ───────────────────────────────────────────────────────────────
 
     @classmethod
     def generate_launch_token(cls, session_id: str) -> str:
@@ -86,21 +152,17 @@ class ExamEngineService:
         except Exception:
             return None
 
-        session = cls.get_session(str(session_id))
-        if not session or session.get("launch_token_claimed"):
-            return None
-
-        session["launch_token_claimed"] = True
-        if not session.get("session_token"):
-            session["session_token"] = cls.generate_session_token(
-                str(session_id), str(session.get("student_id") or "")
-            )
-        cls._save_session_record(session)
-        return str(session["session_token"])
+        with transaction.atomic():
+            session = ExamSession.objects.select_for_update().filter(id=session_id).first()
+            if not session or session.launch_token_claimed:
+                return None
+            session.launch_token_claimed = True
+            session.save(update_fields=["launch_token_claimed", "updated_at"])
+        return cls.generate_session_token(str(session_id), cls._candidate_key(session))
 
     @classmethod
     def generate_session_token(cls, session_id: str, candidate_identifier: str = "") -> str:
-        """Issues a cryptographically signed, tamper-proof session token bound to a specific exam session."""
+        """Issues a signed, tamper-proof session token bound to a specific exam session."""
         from django.core import signing
         payload = {
             "session_id": str(session_id),
@@ -112,7 +174,7 @@ class ExamEngineService:
 
     @classmethod
     def verify_session_token(cls, token: Optional[str], session_id: str) -> bool:
-        """Verifies if the provided session token is cryptographically authentic, unexpired, and matches session_id."""
+        """Verifies a session token is authentic, unexpired, and bound to session_id."""
         from django.core import signing
         if not token or not isinstance(token, str):
             return False
@@ -120,11 +182,15 @@ class ExamEngineService:
             payload = signing.loads(token.strip(), salt=cls.EXAM_SESSION_SALT, max_age=cls.EXAM_SESSION_MAX_AGE)
             if not isinstance(payload, dict) or payload.get("type") != "exam_session":
                 return False
-            if str(payload.get("session_id")) != str(session_id):
-                return False
-            return True
+            return str(payload.get("session_id")) == str(session_id)
         except Exception:
             return False
+
+    @staticmethod
+    def _candidate_key(session: ExamSession) -> str:
+        return str(session.student_id) if session.student_id else session.candidate_phone
+
+    # ── Question sampling ────────────────────────────────────────────────────
 
     @classmethod
     def _load_questions_pool_from_file(cls) -> List[Dict[str, Any]]:
@@ -278,6 +344,91 @@ class ExamEngineService:
             "image": q.get("image"),
         }
 
+    # ── Serialization ────────────────────────────────────────────────────────
+
+    @classmethod
+    def serialize_session(
+        cls,
+        s: ExamSession,
+        include_questions: bool = True,
+        include_events: bool = False,
+    ) -> Dict[str, Any]:
+        """Plain-dict view of a session (stable contract for candidate/admin formatters)."""
+        student = s.student if s.student_id else None
+        cohort = s.cohort if s.cohort_id else None
+        name = s.candidate_name or (student.get_full_name() if student else "") or s.candidate_phone or "Candidate"
+        certificate = getattr(s, "certificate", None) if s.pk else None
+
+        data: Dict[str, Any] = {
+            "id": str(s.id),
+            "student_id": str(s.student_id) if s.student_id else s.candidate_phone,
+            "user_id": str(s.student_id) if s.student_id else "",
+            "candidate_phone": s.candidate_phone,
+            "student_phone": s.candidate_phone or (student.phone_number if student else ""),
+            "student_code": (getattr(student, "student_id", "") if student else "") or s.candidate_phone,
+            "student_name": name,
+            "exam_id": str(s.exam_id) if s.exam_id else None,
+            "cohort_id": str(s.cohort_id) if s.cohort_id else None,
+            "cohort_name": cohort.name if cohort else "",
+            "track": s.track,
+            "status": s.status,
+            "started_at": _iso(s.started_at),
+            "expires_at": _iso(s.expires_at),
+            "submitted_at": _iso(s.submitted_at),
+            "duration_minutes": s.duration_minutes,
+            "score": s.score,
+            "total_questions": s.total_questions,
+            "passing_score": cls.PASSING_SCORE,
+            "passed": s.passed,
+            "violation_count": s.violation_count,
+            "integrity_score": s.integrity_score,
+            "is_published": s.is_published,
+            "published_at": _iso(s.published_at),
+            "approved_at": _iso(s.approved_at),
+            "has_certificate": certificate is not None,
+            "certificate_number": certificate.certificate_number if certificate is not None else "",
+            "board_decision": s.board_decision,
+            "board_notes": s.board_notes,
+            "board_reviewed_at": _iso(s.board_reviewed_at),
+            "training_decision": s.training_decision,
+            "training_notes": s.training_notes,
+            "training_reviewed_at": _iso(s.training_reviewed_at),
+            "approval_notes": s.approval_notes,
+            "identity_image": _file_url(s.identity_image),
+            "preflight_checks": s.preflight_checks or {},
+            "created_at": _iso(s.created_at),
+            "updated_at": _iso(s.updated_at),
+        }
+
+        if include_questions:
+            data["session_questions"] = [
+                {
+                    "sequence_number": q.sequence_number,
+                    "selected_option": q.selected_option,
+                    "is_correct": q.is_correct,
+                    "answered_at": _iso(q.answered_at),
+                    "frozen_data": q.frozen_data or {},
+                }
+                for q in s.session_questions.all()
+            ]
+
+        if include_events:
+            data["proctoring_events"] = [
+                {
+                    "id": str(e.id),
+                    "session_id": str(s.id),
+                    "event_type": e.event_type,
+                    "snapshot_image": _file_url(e.snapshot_image),
+                    "metadata": e.metadata or {},
+                    "is_violation": e.is_violation,
+                    "created_at": _iso(e.created_at),
+                }
+                for e in s.proctoring_events.all()
+            ]
+        return data
+
+    # ── Lifecycle ────────────────────────────────────────────────────────────
+
     @classmethod
     def start_exam_session(
         cls,
@@ -286,204 +437,221 @@ class ExamEngineService:
         track: str = "STUDENT",
         duration_minutes: int = 20,
         student_name: Optional[str] = None,
+        request_meta: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """
         Initiates a 20-minute exam attempt with 20 fresh randomly pulled questions.
-        Saves frozen question payload to guarantee historical immutability.
+        ``student`` is a User instance, or a phone-number string for anonymous public candidates.
+        Frozen question payloads guarantee historical immutability.
         """
         now = timezone.now()
-        expires_at = now + timedelta(minutes=duration_minutes)
+        request_meta = request_meta or {}
+        track = (track or "STUDENT").upper()
 
         sampled_questions = cls.sample_20_questions()
         if len(sampled_questions) < cls.TOTAL_QUESTIONS:
             logger.warning("Sampled %d questions instead of 20.", len(sampled_questions))
 
-        # Build session question items with frozen data
-        session_questions_data = []
-        for seq, q_payload in enumerate(sampled_questions):
-            session_questions_data.append({
-                "sequence_number": seq + 1,
-                "selected_option": "",
-                "is_correct": None,
-                "answered_at": None,
-                "frozen_data": q_payload,
-            })
+        user = student if hasattr(student, "pk") else None
+        phone = normalize_identifier(getattr(user, "phone_number", "") if user else str(student or ""))
+        name = (student_name or (user.get_full_name() if user else "") or "").strip()
+        if not name:
+            from apps.examinations.services.credit_service import ExamCreditService
+            name = ExamCreditService.get_candidate_name(phone) or "Candidate"
 
-        session_id = str(uuid.uuid4())
-        user_id = str(getattr(student, "id", student))
-        from apps.examinations.services.credit_service import ExamCreditService
-        user_name = (
-            student_name
-            or getattr(student, "full_name", None)
-            or ExamCreditService.get_candidate_name(user_id)
-            or "Candidate"
-        )
+        if not exam_id and track in ("PUBLIC", "GUEST") and Exam.objects.filter(id=PUBLIC_EXAM_ID).exists():
+            exam_id = PUBLIC_EXAM_ID
 
-        session_token = cls.generate_session_token(session_id, user_id)
+        exam = Exam.objects.select_related("cohort").filter(id=exam_id).first() if exam_id else None
+        cohort = exam.cohort if exam and exam.cohort_id else None
+        if cohort is None and user is not None and track in ExamSession.REVIEWED_TRACKS:
+            cohort = user.enrolled_cohorts.filter(is_active=True).first() or user.enrolled_cohorts.first()
 
-        session_obj = {
-            "id": session_id,
-            "session_token": session_token,
-            "student_id": user_id,
-            "student_name": user_name,
-            "exam_id": str(exam_id) if exam_id else None,
-            "track": track,
-            "status": "ACTIVE",
-            "started_at": now.isoformat(),
-            "expires_at": expires_at.isoformat(),
-            "submitted_at": None,
-            "duration_minutes": duration_minutes,
-            "score": None,
-            "total_questions": len(session_questions_data),
-            "passing_score": cls.PASSING_SCORE,
-            "passed": None,
-            "violation_count": 0,
-            "session_questions": session_questions_data,
-            "created_at": now.isoformat(),
-            "updated_at": now.isoformat(),
-        }
+        with transaction.atomic():
+            session = ExamSession.objects.create(
+                student=user,
+                candidate_phone=phone,
+                candidate_name=name,
+                exam=exam,
+                cohort=cohort,
+                track=track,
+                status=ExamSessionStatus.ACTIVE,
+                started_at=now,
+                expires_at=now + timedelta(minutes=duration_minutes),
+                duration_minutes=duration_minutes,
+                total_questions=len(sampled_questions),
+                device_fingerprint=(request_meta.get("device_fingerprint") or "")[:200],
+                ip_address=request_meta.get("ip") or None,
+                user_agent=(request_meta.get("user_agent") or "")[:300],
+            )
 
-        # Backup save to sessions file
-        cls._save_session_record(session_obj)
-
-        logger.info(
-            "Created ExamSession %s for user %s (track=%s) with %d questions.",
-            session_id, user_id, track, len(session_questions_data)
-        )
-        return session_obj
-
-    @classmethod
-    def _save_session_record(cls, session_dict: Dict[str, Any]) -> None:
-        try:
-            os.makedirs(os.path.dirname(SESSIONS_BACKUP_FILE), exist_ok=True)
-            sessions = []
-            if os.path.exists(SESSIONS_BACKUP_FILE):
+            known_ids = set()
+            candidate_ids = [q.get("id") for q in sampled_questions if q.get("id")]
+            valid_uuids = []
+            for cid in candidate_ids:
                 try:
-                    with open(SESSIONS_BACKUP_FILE, "r", encoding="utf-8") as f:
-                        sessions = json.load(f)
-                except Exception:
-                    sessions = []
+                    valid_uuids.append(uuid.UUID(str(cid)))
+                except (ValueError, AttributeError):
+                    continue
+            if valid_uuids:
+                known_ids = {str(i) for i in QuizQuestion.objects.filter(id__in=valid_uuids).values_list("id", flat=True)}
 
-            # Replace or append
-            replaced = False
-            for idx, s in enumerate(sessions):
-                if str(s.get("id")) == str(session_dict.get("id")):
-                    sessions[idx] = session_dict
-                    replaced = True
-                    break
-            if not replaced:
-                sessions.insert(0, session_dict)
+            SessionQuestion.objects.bulk_create([
+                SessionQuestion(
+                    session=session,
+                    question_id=q["id"] if str(q.get("id")) in known_ids else None,
+                    frozen_data=q,
+                    sequence_number=seq + 1,
+                )
+                for seq, q in enumerate(sampled_questions)
+            ])
+            ProctoringEvent.objects.create(
+                session=session,
+                event_type="SESSION_START",
+                metadata={"ip": request_meta.get("ip"), "user_agent": (request_meta.get("user_agent") or "")[:200]},
+            )
+            if user is not None:
+                from apps.audit.services.audit_service import AuditService
+                AuditService.log_exam_started(session, user)
 
-            temp = f"{SESSIONS_BACKUP_FILE}.tmp"
-            with open(temp, "w", encoding="utf-8") as f:
-                json.dump(sessions, f, indent=2, ensure_ascii=False)
-            os.replace(temp, SESSIONS_BACKUP_FILE)
-        except Exception as e:
-            logger.error("Failed saving session record %s: %s", session_dict.get("id"), e)
+        logger.info("Created ExamSession %s for %s (track=%s) with %d questions.",
+                    session.id, phone or getattr(user, "id", "?"), track, len(sampled_questions))
+        return cls.serialize_session(cls._load(session.id))
 
     @classmethod
-    def get_session(cls, session_id: str) -> Optional[Dict[str, Any]]:
-        if not os.path.exists(SESSIONS_BACKUP_FILE):
-            return None
+    def _load(cls, session_id: Any) -> Optional[ExamSession]:
         try:
-            with open(SESSIONS_BACKUP_FILE, "r", encoding="utf-8") as f:
-                sessions = json.load(f)
-                for s in sessions:
-                    if str(s.get("id")) == str(session_id):
-                        return s
+            return (
+                ExamSession.objects.select_related("student", "cohort", "exam")
+                .prefetch_related("session_questions")
+                .get(id=session_id)
+            )
         except Exception:
             return None
-        return None
+
+    @classmethod
+    def get_session(cls, session_id: str, include_events: bool = False) -> Optional[Dict[str, Any]]:
+        session = cls._load(session_id)
+        if not session:
+            return None
+        if include_events:
+            session = (
+                ExamSession.objects.select_related("student", "cohort", "exam")
+                .prefetch_related("session_questions", "proctoring_events")
+                .get(id=session.id)
+            )
+        return cls.serialize_session(session, include_events=include_events)
 
     @classmethod
     def record_answer(cls, session_id: str, sequence_number: int, selected_option: str) -> Dict[str, Any]:
-        session = cls.get_session(session_id)
-        if not session:
-            raise ValueError(f"Exam session {session_id} not found.")
-
-        if session.get("status") != "ACTIVE":
-            raise ValueError(f"Cannot record answer: Session status is '{session.get('status')}'.")
-
-        now = timezone.now()
-        expires_at_str = session.get("expires_at")
-        if expires_at_str:
-            expires_at = datetime.fromisoformat(expires_at_str.replace("Z", "+00:00"))
-            if now > expires_at:
-                session["status"] = "EXPIRED"
-                cls._save_session_record(session)
-                raise ValueError("Exam session time limit (20 min) has expired.")
-
         clean_opt = (selected_option or "").strip().upper()
         if clean_opt not in ("A", "B", "C", "D"):
             raise ValueError("Invalid answer option. Must be A, B, C, or D.")
 
-        questions = session.get("session_questions", [])
-        target_q = None
-        for q in questions:
-            if q.get("sequence_number") == sequence_number:
-                target_q = q
-                break
+        with transaction.atomic():
+            session = ExamSession.objects.select_for_update().filter(id=session_id).first()
+            if not session:
+                raise ValueError(f"Exam session {session_id} not found.")
+            if session.status != ExamSessionStatus.ACTIVE:
+                raise ValueError(f"Cannot record answer: Session status is '{session.status}'.")
 
-        if not target_q:
-            raise ValueError(f"Question #{sequence_number} not found in this exam session.")
+            now = timezone.now()
+            if session.expires_at and now > session.expires_at:
+                session.status = ExamSessionStatus.EXPIRED
+                session.save(update_fields=["status", "updated_at"])
+                raise ValueError("Exam session time limit (20 min) has expired.")
 
-        target_q["selected_option"] = clean_opt
-        target_q["answered_at"] = now.isoformat()
-        correct_opt = (target_q.get("frozen_data", {}).get("correct_option") or "").strip().upper()
-        target_q["is_correct"] = (clean_opt == correct_opt)
+            target = SessionQuestion.objects.filter(session=session, sequence_number=sequence_number).first()
+            if not target:
+                raise ValueError(f"Question #{sequence_number} not found in this exam session.")
 
-        session["updated_at"] = now.isoformat()
-        cls._save_session_record(session)
-        return target_q
+            correct_opt = ((target.frozen_data or {}).get("correct_option") or "").strip().upper()
+            target.selected_option = clean_opt
+            target.answered_at = now
+            target.is_correct = clean_opt == correct_opt
+            target.save(update_fields=["selected_option", "answered_at", "is_correct", "updated_at"])
+
+        return {
+            "sequence_number": target.sequence_number,
+            "selected_option": target.selected_option,
+            "answered_at": _iso(target.answered_at),
+            "is_correct": target.is_correct,
+        }
 
     @classmethod
     def grade_session(cls, session_id: str) -> Dict[str, Any]:
         """
-        Auto-grades the 20-question session.
-        Grades are immutable once computed.
+        Auto-grades the session once. Grades are immutable: calling again returns the stored result.
+        Student/B2B sessions enter board review (or FLAGGED if integrity threshold is breached);
+        Guest/Public sessions are published immediately.
         """
-        session = cls.get_session(session_id)
+        with transaction.atomic():
+            session = ExamSession.objects.select_for_update().filter(id=session_id).first()
+            if not session:
+                raise ValueError(f"Exam session {session_id} not found.")
+
+            if session.status not in (ExamSessionStatus.ACTIVE, ExamSessionStatus.EXPIRED, ExamSessionStatus.PENDING):
+                return cls.serialize_session(cls._load(session.id))
+
+            now = timezone.now()
+            questions = list(session.session_questions.all())
+            correct_count = 0
+            for q in questions:
+                correct_opt = ((q.frozen_data or {}).get("correct_option") or "").strip().upper()
+                is_correct = bool(q.selected_option) and q.selected_option.strip().upper() == correct_opt
+                if q.is_correct != is_correct:
+                    q.is_correct = is_correct
+                    q.save(update_fields=["is_correct", "updated_at"])
+                if is_correct:
+                    correct_count += cls.POINTS_PER_QUESTION
+
+            session.score = correct_count
+            session.passed = correct_count >= cls.PASSING_SCORE
+            session.total_questions = len(questions) or session.total_questions
+            # A session graded after its deadline is stamped with the deadline, not the grading time.
+            session.submitted_at = min(now, session.expires_at) if session.expires_at else now
+
+            if session.requires_review:
+                threshold = getattr(settings, "EXAM_MAX_VIOLATIONS_BEFORE_FLAG", 3)
+                session.status = (
+                    ExamSessionStatus.FLAGGED if session.violation_count >= threshold
+                    else ExamSessionStatus.BOARD_REVIEW
+                )
+            else:
+                session.status = ExamSessionStatus.PUBLISHED
+                session.is_published = True
+                session.published_at = now
+
+            session.save()
+            ProctoringEvent.objects.create(
+                session=session,
+                event_type="SESSION_END",
+                metadata={"status": session.status, "violations": session.violation_count},
+            )
+            if session.student_id:
+                from apps.audit.services.audit_service import AuditService
+                AuditService.log_exam_submitted(session, session.student, correct_count, bool(session.passed))
+                if session.status == ExamSessionStatus.FLAGGED:
+                    AuditService.log_exam_flagged(
+                        session, session.student, "THRESHOLD_EXCEEDED", session.violation_count
+                    )
+
+        logger.info("Graded ExamSession %s: %d/%d (passed=%s) -> %s",
+                    session.id, correct_count, len(questions), session.passed, session.status)
+        return cls.serialize_session(cls._load(session.id))
+
+    # ── Proctoring ───────────────────────────────────────────────────────────
+
+    @classmethod
+    def record_heartbeat(cls, session_id: str) -> Dict[str, Any]:
+        """Liveness ping. Updates ``last_heartbeat_at`` without storing a row."""
+        session = ExamSession.objects.filter(id=session_id).first()
         if not session:
             raise ValueError(f"Exam session {session_id} not found.")
-
-        # If already graded, return immutable result
-        if session.get("score") is not None and session.get("status") not in ("ACTIVE", "EXPIRED"):
-            return session
-
         now = timezone.now()
-        questions = session.get("session_questions", [])
-        correct_count = 0
-
-        for q in questions:
-            selected = (q.get("selected_option") or "").strip().upper()
-            correct_opt = (q.get("frozen_data", {}).get("correct_option") or "").strip().upper()
-            is_correct = (selected == correct_opt) and bool(selected)
-            q["is_correct"] = is_correct
-            if is_correct:
-                correct_count += cls.POINTS_PER_QUESTION
-
-        session["score"] = correct_count
-        session["passed"] = (correct_count >= cls.PASSING_SCORE)
-        session["submitted_at"] = now.isoformat()
-
-        track = (session.get("track") or "STUDENT").upper()
-        if track in ("STUDENT", "B2B"):
-            # Enters Stage 1 Board Review for proctored student accreditation
-            session["status"] = "BOARD_REVIEW"
-        else:
-            # Guest & Public candidates get instant published results
-            session["status"] = "PUBLISHED"
-            session["is_published"] = True
-            session["published_at"] = now.isoformat()
-
-        session["updated_at"] = now.isoformat()
-        cls._save_session_record(session)
-
-        logger.info(
-            "Graded ExamSession %s: Score %d/%d (Passed: %s) -> Status: %s",
-            session_id, correct_count, len(questions), session["passed"], session["status"]
-        )
-        return session
+        ExamSession.objects.filter(id=session.id).update(last_heartbeat_at=now)
+        remaining = max(0, int((session.expires_at - now).total_seconds())) if session.expires_at else 0
+        return {"status": session.status, "time_remaining_seconds": remaining}
 
     @classmethod
     def record_proctoring_event(
@@ -492,57 +660,123 @@ class ExamEngineService:
         event_type: str,
         snapshot_image: str = "",
         metadata: Optional[Dict[str, Any]] = None,
-        is_violation: bool = True,
+        request_meta: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """
-        Logs proctoring telemetry (tab switch, window blur, webcam snapshot, microphone spike).
-        Increments violation counter when violation is flagged.
-        """
-        session = cls.get_session(session_id)
-        if not session:
-            raise ValueError(f"Exam session {session_id} not found.")
+        Logs a proctoring event.
 
-        now = timezone.now()
-        event_id = str(uuid.uuid4())
-        event_obj = {
-            "id": event_id,
-            "session_id": session_id,
+        The violation flag and integrity score are derived here from the event type; whatever the
+        client claims is ignored. Images are decoded, validated and stored as files, and are only
+        kept for sessions that go through board review.
+        """
+        event_type = (event_type or "").strip().upper()
+        valid_types = {t for t, _ in ProctoringEvent.EVENT_TYPES}
+        if event_type not in valid_types:
+            raise ValueError(f"Unknown proctoring event type '{event_type}'.")
+        if event_type == "HEARTBEAT":
+            hb = cls.record_heartbeat(session_id)
+            return {"event_type": "HEARTBEAT", "is_violation": False, **hb}
+        request_meta = request_meta or {}
+
+        with transaction.atomic():
+            session = ExamSession.objects.select_for_update().filter(id=session_id).first()
+            if not session:
+                raise ValueError(f"Exam session {session_id} not found.")
+            if session.status != ExamSessionStatus.ACTIVE:
+                raise ValueError(f"Session is not active (status '{session.status}').")
+
+            now = timezone.now()
+            proctored = session.requires_review
+            weight = ProctoringEvent.VIOLATION_WEIGHTS.get(event_type, 0)
+            is_violation = proctored and weight > 0
+
+            # Hard cap on stored rows; violations are always kept.
+            if not is_violation and session.proctoring_events.count() >= MAX_EVENTS_PER_SESSION:
+                return {"event_type": event_type, "is_violation": False, "stored": False}
+
+            clean_meta = metadata if isinstance(metadata, dict) else {}
+            if len(json.dumps(clean_meta, default=str)) > MAX_METADATA_CHARS:
+                clean_meta = {"truncated": True}
+
+            image_file = None
+            if proctored and snapshot_image and (event_type in ProctoringEvent.EVIDENCE_TYPES or is_violation):
+                image_file = decode_image(snapshot_image)
+
+            event = ProctoringEvent(
+                session=session,
+                event_type=event_type,
+                metadata=clean_meta,
+                is_violation=is_violation,
+            )
+            if image_file:
+                event.snapshot_image.save(image_file.name, image_file, save=False)
+            event.save()
+
+            updates: Dict[str, Any] = {"last_heartbeat_at": now}
+            if is_violation:
+                updates["violation_count"] = F("violation_count") + 1
+            ExamSession.objects.filter(id=session.id).update(**updates)
+
+            if proctored:
+                cls._detect_environment_change(session, request_meta)
+            session.refresh_from_db(fields=["violation_count"])
+            if is_violation:
+                cls._recompute_integrity(session)
+
+        return {
+            "id": str(event.id),
+            "session_id": str(session.id),
             "event_type": event_type,
-            "snapshot_image": snapshot_image or "",
-            "metadata": metadata or {},
             "is_violation": is_violation,
-            "created_at": now.isoformat(),
+            "snapshot_image": _file_url(event.snapshot_image),
+            "created_at": _iso(event.created_at),
+            "violation_count": session.violation_count,
+            "integrity_score": session.integrity_score,
+            "max_violations": getattr(settings, "EXAM_MAX_VIOLATIONS_BEFORE_FLAG", 3),
         }
 
-        if "proctoring_events" not in session:
-            session["proctoring_events"] = []
+    @classmethod
+    def _recompute_integrity(cls, session: ExamSession) -> None:
+        """integrity_score = 100 - sum(weight x count of violation events), floored at 0."""
+        penalty = 0
+        counts = (
+            session.proctoring_events.filter(is_violation=True)
+            .values_list("event_type")
+            .order_by()
+        )
+        tally: Dict[str, int] = {}
+        for (etype,) in counts:
+            tally[etype] = tally.get(etype, 0) + 1
+        for etype, n in tally.items():
+            penalty += ProctoringEvent.VIOLATION_WEIGHTS.get(etype, 0) * n
+        score = max(0, 100 - penalty)
+        ExamSession.objects.filter(id=session.id).update(integrity_score=score)
+        session.integrity_score = score
 
-        session["proctoring_events"].append(event_obj)
-        if is_violation:
-            session["violation_count"] = session.get("violation_count", 0) + 1
-
-        session["updated_at"] = now.isoformat()
-        cls._save_session_record(session)
-
-        # Also attempt DB persist if active
-        try:
-            from apps.examinations.models import ExamSession, ProctoringEvent
-            db_session = ExamSession.objects.filter(id=session_id).first()
-            if db_session:
+    @classmethod
+    def _detect_environment_change(cls, session: ExamSession, request_meta: Dict[str, str]) -> None:
+        """Mid-exam IP or device changes are recorded as violations (once per distinct new value)."""
+        ip = request_meta.get("ip")
+        if ip and session.ip_address and str(session.ip_address) != ip:
+            if not session.proctoring_events.filter(event_type="IP_CHANGE", metadata__ip=ip).exists():
                 ProctoringEvent.objects.create(
-                    session=db_session,
-                    event_type=event_type,
-                    snapshot_image=snapshot_image or "",
-                    metadata=metadata or {},
-                    is_violation=is_violation,
+                    session=session, event_type="IP_CHANGE", is_violation=True,
+                    metadata={"ip": ip, "original_ip": str(session.ip_address)},
                 )
-                if is_violation:
-                    db_session.violation_count += 1
-                    db_session.save(update_fields=["violation_count", "updated_at"])
-        except Exception as e:
-            logger.debug("Database proctoring event create skipped: %s", e)
+                ExamSession.objects.filter(id=session.id).update(violation_count=F("violation_count") + 1)
+                session.refresh_from_db(fields=["violation_count"])
+                cls._recompute_integrity(session)
 
-        return event_obj
+        fingerprint = (request_meta.get("device_fingerprint") or "")[:200]
+        if fingerprint and session.device_fingerprint and session.device_fingerprint != fingerprint:
+            if not session.proctoring_events.filter(event_type="DEVICE_CHANGE", metadata__device=fingerprint).exists():
+                ProctoringEvent.objects.create(
+                    session=session, event_type="DEVICE_CHANGE", is_violation=True,
+                    metadata={"device": fingerprint},
+                )
+                ExamSession.objects.filter(id=session.id).update(violation_count=F("violation_count") + 1)
+                session.refresh_from_db(fields=["violation_count"])
+                cls._recompute_integrity(session)
 
     @classmethod
     def record_preflight_identity(
@@ -551,139 +785,99 @@ class ExamEngineService:
         selfie_image: str,
         preflight_checks: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """
-        Stores pre-flight identity snapshot and hardware diagnostics.
-        """
-        session = cls.get_session(session_id)
+        """Stores the pre-flight identity selfie (as a file) and hardware diagnostics."""
+        session = ExamSession.objects.filter(id=session_id).first()
         if not session:
             return
+        checks = preflight_checks if isinstance(preflight_checks, dict) else {}
+        if len(json.dumps(checks, default=str)) > MAX_METADATA_CHARS:
+            checks = {"truncated": True}
+        session.preflight_checks = checks
 
-        session["identity_image"] = selfie_image
-        session["preflight_checks"] = preflight_checks or {}
-        session["updated_at"] = timezone.now().isoformat()
+        image_file = decode_image(selfie_image) if selfie_image else None
+        if image_file:
+            session.identity_image.save(image_file.name, image_file, save=False)
+        session.save(update_fields=["identity_image", "preflight_checks", "updated_at"])
+        ProctoringEvent.objects.create(
+            session=session,
+            event_type="IDENTITY_CHECK",
+            metadata={"has_selfie": bool(image_file), "checks": checks},
+            is_violation=False,
+        )
 
-        # Add as IDENTITY_CHECK proctoring event
-        if selfie_image:
-            cls.record_proctoring_event(
-                session_id=session_id,
-                event_type="IDENTITY_CHECK",
-                snapshot_image=selfie_image,
-                metadata={"type": "preflight_selfie", "checks": preflight_checks or {}},
-                is_violation=False,
-            )
-
-        cls._save_session_record(session)
+    # ── Student exam listing ─────────────────────────────────────────────────
 
     @classmethod
     def get_student_attempt_for_exam(cls, student_id: str, exam_id: str) -> Optional[Dict[str, Any]]:
-        """
-        Finds the student's attempt for a specific scheduled exam.
-        Enforces 1 attempt policy.
-        """
-        sessions = []
-        if os.path.exists(SESSIONS_BACKUP_FILE):
-            try:
-                with open(SESSIONS_BACKUP_FILE, "r", encoding="utf-8") as f:
-                    sessions = json.load(f)
-            except Exception:
-                sessions = []
-
-        for s in sessions:
-            if str(s.get("student_id")) == str(student_id) and str(s.get("exam_id")) == str(exam_id):
-                return s
-        return None
+        """Finds the student's attempt for a specific scheduled exam (1-attempt policy)."""
+        session = (
+            ExamSession.objects.filter(student_id=student_id, exam_id=exam_id)
+            .select_related("student", "cohort", "exam")
+            .prefetch_related("session_questions")
+            .order_by("-created_at")
+            .first()
+        )
+        return cls.serialize_session(session) if session else None
 
     @classmethod
     def list_student_available_exams(cls, student: Any) -> List[Dict[str, Any]]:
         """
-        Lists official scheduled exams available for an enrolled student.
-        Attaches the student's attempt status, session ID, and grade details.
+        Lists the official exams an enrolled student may sit, with their attempt state.
+        Score and pass/fail are hidden until the result is PUBLISHED.
         """
         from apps.examinations.services.exam_service import ExamService
-        all_exams = ExamService.list_exams(exam_type="STUDENT", status="PUBLISHED")
 
-        student_id = str(getattr(student, "id", student))
-        enrolled_cohort_ids = set()
-        try:
-            if hasattr(student, "enrolled_cohorts"):
-                enrolled_cohort_ids = {str(c.id) for c in student.enrolled_cohorts.all()}
-        except Exception:
-            enrolled_cohort_ids = set()
+        enrolled = {str(c.id) for c in student.enrolled_cohorts.all()} if hasattr(student, "enrolled_cohorts") else set()
+        if not enrolled:
+            return []  # not enrolled in any cohort -> no official exams
 
         now = timezone.now()
         results = []
-
-        for exam in all_exams:
-            exam_id = str(exam.get("id"))
+        for exam in ExamService.list_exams(exam_type="STUDENT", status="PUBLISHED"):
             cohort_id = exam.get("cohort_id")
-
-            # If exam is restricted to a cohort, verify student enrollment
-            if cohort_id and enrolled_cohort_ids and str(cohort_id) not in enrolled_cohort_ids:
+            if cohort_id and str(cohort_id) not in enrolled:
                 continue
 
-            # Calculate window status
-            open_date_str = exam.get("open_date")
-            closing_date_str = exam.get("closing_date")
-
-            is_open = True
-            is_upcoming = False
-            is_closed = False
-
-            if open_date_str:
+            def _parse(v):
                 try:
-                    open_dt = datetime.fromisoformat(open_date_str.replace("Z", "+00:00"))
-                    if now < open_dt:
-                        is_open = False
-                        is_upcoming = True
+                    return datetime.fromisoformat(v.replace("Z", "+00:00")) if v else None
                 except Exception:
-                    pass
+                    return None
 
-            if closing_date_str:
-                try:
-                    close_dt = datetime.fromisoformat(closing_date_str.replace("Z", "+00:00"))
-                    if now > close_dt:
-                        is_open = False
-                        is_closed = True
-                except Exception:
-                    pass
+            open_dt, close_dt = _parse(exam.get("open_date")), _parse(exam.get("closing_date"))
+            is_upcoming = bool(open_dt and now < open_dt)
+            is_closed = bool(close_dt and now > close_dt)
+            is_open = not is_upcoming and not is_closed
 
-            attempt = cls.get_student_attempt_for_exam(student_id, exam_id)
-            attempt_info = {
-                "has_attempt": bool(attempt),
-                "attempt_id": attempt.get("id") if attempt else None,
-                "status": attempt.get("status") if attempt else "NOT_STARTED",
-                "score": attempt.get("score") if attempt else None,
-                "passed": attempt.get("passed") if attempt else None,
-                "total_questions": 20,
-                "passing_score": cls.PASSING_SCORE,
-                "time_remaining_seconds": 0,
-            }
+            attempt = cls.get_student_attempt_for_exam(str(student.id), str(exam["id"]))
+            if attempt and attempt["status"] == ExamSessionStatus.ACTIVE:
+                exp = _parse(attempt.get("expires_at"))
+                if exp and now > exp:
+                    attempt = cls.grade_session(attempt["id"])
 
-            if attempt and attempt.get("status") == "ACTIVE":
-                expires_at_str = attempt.get("expires_at")
-                if expires_at_str:
-                    try:
-                        expires_at = datetime.fromisoformat(expires_at_str.replace("Z", "+00:00"))
-                        rem = (expires_at - now).total_seconds()
-                        if rem <= 0:
-                            # Auto grade expired session
-                            cls.grade_session(attempt["id"])
-                            attempt = cls.get_session(attempt["id"])
-                            attempt_info["status"] = attempt.get("status", "BOARD_REVIEW")
-                            attempt_info["score"] = attempt.get("score")
-                            attempt_info["passed"] = attempt.get("passed")
-                        else:
-                            attempt_info["time_remaining_seconds"] = max(0, int(rem))
-                    except Exception:
-                        pass
+            published = bool(attempt and attempt["status"] == ExamSessionStatus.PUBLISHED)
+            remaining = 0
+            if attempt and attempt["status"] == ExamSessionStatus.ACTIVE:
+                exp = _parse(attempt.get("expires_at"))
+                remaining = max(0, int((exp - now).total_seconds())) if exp else 0
 
             item = dict(exam)
             item["window_status"] = "UPCOMING" if is_upcoming else ("CLOSED" if is_closed else "OPEN")
-            item["can_start"] = (is_open and (not attempt or attempt.get("status") == "ACTIVE"))
-            item["attempt"] = attempt_info
+            item["can_start"] = is_open and (not attempt or attempt["status"] == ExamSessionStatus.ACTIVE)
+            item["attempt"] = {
+                "has_attempt": bool(attempt),
+                "attempt_id": attempt["id"] if attempt else None,
+                "status": attempt["status"] if attempt else "NOT_STARTED",
+                "score": attempt["score"] if published else None,
+                "passed": attempt["passed"] if published else None,
+                "total_questions": 20,
+                "passing_score": cls.PASSING_SCORE,
+                "time_remaining_seconds": remaining,
+            }
             results.append(item)
-
         return results
+
+    # ── Admin / reviewer listing ─────────────────────────────────────────────
 
     @classmethod
     def list_all_sessions(
@@ -692,109 +886,31 @@ class ExamEngineService:
         stage: Optional[str] = None,
         track: Optional[str] = None,
         search: Optional[str] = None,
+        limit: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        """
-        Lists all exam sessions with file fallback.
-        """
-        sessions = []
-        if os.path.exists(SESSIONS_BACKUP_FILE):
-            try:
-                with open(SESSIONS_BACKUP_FILE, "r", encoding="utf-8") as f:
-                    sessions = json.load(f)
-            except Exception:
-                sessions = []
-
-        results = []
-        search_lower = (search or "").strip().lower()
-
-        for s in sessions:
-            if stage and stage.upper() != "ALL" and s.get("status") != stage.upper():
-                continue
-            if track and track.upper() != "ALL" and (s.get("track") or "").upper() != track.upper():
-                continue
-            if cohort_id and cohort_id != "ALL" and str(s.get("cohort_id")) != str(cohort_id):
-                continue
-            if search_lower:
-                s_name = (s.get("student_name") or "").lower()
-                s_id = str(s.get("student_id") or "").lower()
-                if search_lower not in s_name and search_lower not in s_id:
-                    continue
-
-            results.append(s)
-
-        # Sort by updated_at or created_at desc
-        results.sort(key=lambda x: x.get("created_at", ""), reverse=True)
-        return results
-
-    @classmethod
-    def update_session_stage_action(
-        cls,
-        session_id: str,
-        action: str,
-        decision: str,
-        notes: str,
-        reviewer_user: Any,
-    ) -> Dict[str, Any]:
-        """
-        Updates session review stage in fallback storage and enforces sequential governance.
-        """
-        session = cls.get_session(session_id)
-        if not session:
-            raise ValueError(f"Exam session {session_id} not found.")
-
-        now = timezone.now().isoformat()
-        current_status = session.get("status")
-        rev_name = getattr(reviewer_user, "full_name", None) or getattr(reviewer_user, "phone_number", None) or "Admin"
-
-        if action == "BOARD_DECISION":
-            if current_status not in ("SUBMITTED", "BOARD_REVIEW"):
-                raise ValueError(f"Cannot perform Board Review in stage '{current_status}'.")
-            session["board_decision"] = decision.upper()
-            session["board_notes"] = notes
-            session["board_reviewed_at"] = now
-            session["board_reviewer_name"] = rev_name
-            session["status"] = "TRAINING_REVIEW" if decision.upper() == "APPROVE" else "REJECTED"
-
-        elif action == "TRAINING_DECISION":
-            if current_status != "TRAINING_REVIEW":
-                raise ValueError(f"Cannot perform Training Audit in stage '{current_status}'.")
-            session["training_decision"] = decision.upper()
-            session["training_notes"] = notes
-            session["training_reviewed_at"] = now
-            session["training_admin_name"] = rev_name
-            session["status"] = "SYSTEM_REVIEW" if decision.upper() == "APPROVE" else "REJECTED"
-
-        elif action == "SYSTEM_APPROVE":
-            if current_status != "SYSTEM_REVIEW":
-                raise ValueError(f"Cannot execute final System Admin approval in stage '{current_status}'.")
-            session["approved_by_name"] = rev_name
-            session["approval_notes"] = notes
-            session["approved_at"] = now
-            session["status"] = "APPROVED"
-            # Auto-assign certificate info
-            session["has_certificate"] = True
-            session["certificate_number"] = f"CERT-SD-{random.randint(100000, 999999)}"
-
-        elif action == "REJECT":
-            session["status"] = "REJECTED"
-            session["approval_notes"] = notes
-
-        session["updated_at"] = now
-        cls._save_session_record(session)
-        return session
-
-    @classmethod
-    def publish_session_fallback(cls, session_id: str, publisher_user: Any) -> Dict[str, Any]:
-        session = cls.get_session(session_id)
-        if not session:
-            raise ValueError(f"Exam session {session_id} not found.")
-        now = timezone.now().isoformat()
-        pub_name = getattr(publisher_user, "full_name", None) or "System Admin"
-        session["is_published"] = True
-        session["published_by_name"] = pub_name
-        session["published_at"] = now
-        session["status"] = "PUBLISHED"
-        session["updated_at"] = now
-        cls._save_session_record(session)
-        return session
-
+        """Summary rows (no questions / events) for admin analytics tables."""
+        qs = ExamSession.objects.select_related("student", "cohort", "exam", "certificate").order_by("-created_at")
+        if stage and stage.upper() != "ALL":
+            qs = qs.filter(status=stage.upper())
+        if track and track.upper() != "ALL":
+            t = track.upper()
+            if t == "STUDENT_GROUP":
+                qs = qs.filter(track__in=ExamSession.REVIEWED_TRACKS)
+            elif t == "PUBLIC_GROUP":
+                qs = qs.filter(track__in=("PUBLIC", "GUEST"))
+            else:
+                qs = qs.filter(track=t)
+        if cohort_id and cohort_id != "ALL":
+            qs = qs.filter(cohort_id=cohort_id)
+        if search and search.strip():
+            s = search.strip()
+            qs = qs.filter(
+                Q(candidate_phone__icontains=s)
+                | Q(candidate_name__icontains=s)
+                | Q(student__first_name__icontains=s)
+                | Q(student__last_name__icontains=s)
+                | Q(student__phone_number__icontains=s)
+            )
+        if limit:
+            qs = qs[:limit]
+        return [cls.serialize_session(s, include_questions=False) for s in qs]

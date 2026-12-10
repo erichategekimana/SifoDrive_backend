@@ -167,7 +167,10 @@ class TutorCohortModulesView(SuccessResponseMixin, APIView):
         except Course.DoesNotExist:
             raise NotFound("Course not found.")
 
-        modules = course.modules.filter(is_deleted=False).order_by("sort_order")
+        modules_qs = course.modules.filter(is_deleted=False).order_by("sort_order")
+        if not _is_admin(request.user):
+            modules_qs = modules_qs.filter(is_published=True)
+        modules = modules_qs
         releases = {
             r.module_id: r
             for r in CohortModuleRelease.objects.filter(cohort=cohort, module__in=modules)
@@ -218,12 +221,15 @@ class TutorCohortModuleReleaseUpdateView(SuccessResponseMixin, APIView):
         except Module.DoesNotExist:
             raise NotFound("Module not found.")
 
+        if not _is_admin(request.user) and not module.is_published:
+            raise PermissionDenied("Only administrator-published modules can be unlocked for a cohort.")
+
         serializer = UpdateCohortModuleReleaseSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
         is_locked = serializer.validated_data.get("is_locked", False)
-        # If is_published was explicitly provided, use it; otherwise deduce from is_locked
-        if "is_published" in serializer.validated_data:
+        # Tutors control access via Lock/Unlock; keep cohort release in sync with lock state
+        if _is_admin(request.user) and "is_published" in serializer.validated_data:
             is_published = serializer.validated_data["is_published"]
         else:
             is_published = not is_locked
@@ -305,6 +311,7 @@ class TutorCohortQuizzesView(SuccessResponseMixin, APIView):
                 "is_locked": is_locked,
                 "is_published_to_cohort": is_published,
                 "is_locked_for_cohort": is_locked,
+                "grades_published": bool(sch.grades_published) if sch else False,
                 "open_date": sch.open_date if sch else q.open_date,
                 "deadline": sch.deadline if sch else q.deadline,
                 "extended_deadline": sch.extended_deadline if sch else None,
@@ -337,15 +344,31 @@ class TutorCohortQuizScheduleView(SuccessResponseMixin, APIView):
         serializer = ScheduleQuizPayloadSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
+        existing = CohortQuizSchedule.objects.filter(cohort=cohort, quiz=quiz).first()
+        if "is_locked" in request.data:
+            is_locked = serializer.validated_data.get("is_locked", False)
+            is_published = (
+                serializer.validated_data.get("is_published", not is_locked)
+                if _is_admin(request.user) and "is_published" in request.data
+                else not is_locked
+            )
+        else:
+            is_locked = existing.is_locked if existing else True
+            is_published = (
+                serializer.validated_data.get("is_published", not is_locked)
+                if _is_admin(request.user) and "is_published" in request.data
+                else (existing.is_published if existing else not is_locked)
+            )
+
         sch = CohortMaterialService.schedule_cohort_quiz(
             cohort=cohort,
             quiz=quiz,
-            open_date=serializer.validated_data.get("open_date"),
-            deadline=serializer.validated_data.get("deadline"),
-            closing_date=serializer.validated_data.get("closing_date"),
-            allow_late_submission=serializer.validated_data.get("allow_late_submission", False),
-            is_published=serializer.validated_data.get("is_published", True),
-            is_locked=serializer.validated_data.get("is_locked", False),
+            open_date=serializer.validated_data.get("open_date") if "open_date" in request.data else (existing.open_date if existing else quiz.open_date),
+            deadline=serializer.validated_data.get("deadline") if "deadline" in request.data else (existing.deadline if existing else quiz.deadline),
+            closing_date=serializer.validated_data.get("closing_date") if "closing_date" in request.data else (existing.closing_date if existing else quiz.closing_date),
+            allow_late_submission=serializer.validated_data.get("allow_late_submission", existing.allow_late_submission if existing else False),
+            is_published=is_published,
+            is_locked=is_locked,
             user=request.user,
         )
 
@@ -368,6 +391,8 @@ class TutorCohortQuizExtendView(SuccessResponseMixin, APIView):
         cohort = _get_cohort_and_validate_access(cohort_id, request.user)
         try:
             quiz = Quiz.objects.get(id=quiz_id, is_deleted=False)
+            if not _is_admin(request.user) and (not quiz.is_published or quiz.status == "DRAFT"):
+                raise PermissionDenied("Only published quizzes can have deadlines extended by tutors.")
         except Quiz.DoesNotExist:
             raise NotFound("Quiz not found.")
 
@@ -398,11 +423,24 @@ class TutorApproachingDeadlinesView(SuccessResponseMixin, APIView):
     permission_classes = [IsStaffOrAdmin]
 
     def get(self, request):
+        from django.utils import timezone
+        today = timezone.now().date()
         user = request.user
+        ongoing_filter = models.Q(end_date__isnull=True) | models.Q(end_date__gte=today)
         if user.role in (UserRole.SYSTEM_ADMIN, UserRole.TRAINING_ADMIN) or user.is_superuser:
-            cohort_ids = list(Cohort.objects.filter(is_active=True).values_list("id", flat=True))
+            cohort_ids = list(
+                Cohort.objects.filter(is_active=True)
+                .exclude(status="ended")
+                .filter(ongoing_filter)
+                .values_list("id", flat=True)
+            )
         else:
-            cohort_ids = list(user.assigned_cohorts.filter(is_active=True).values_list("id", flat=True))
+            cohort_ids = list(
+                user.assigned_cohorts.filter(is_active=True)
+                .exclude(status="ended")
+                .filter(ongoing_filter)
+                .values_list("id", flat=True)
+            )
 
         items = []
 
@@ -443,8 +481,13 @@ class TutorApproachingDeadlinesView(SuccessResponseMixin, APIView):
             .order_by("deadline")
         )
 
+        from apps.lms.models import QuizSubmission
+
         for qs in quiz_schedules:
             effective_deadline = qs.extended_deadline or qs.deadline
+            sub_qs = QuizSubmission.objects.filter(quiz=qs.quiz).filter(
+                models.Q(cohort=qs.cohort) | models.Q(student__enrolled_cohorts=qs.cohort)
+            ).distinct()
             items.append({
                 "id": str(qs.id),
                 "type": "QUIZ",
@@ -455,8 +498,10 @@ class TutorApproachingDeadlinesView(SuccessResponseMixin, APIView):
                 "due_date": effective_deadline.isoformat() if effective_deadline else None,
                 "extended_deadline": qs.extended_deadline.isoformat() if qs.extended_deadline else None,
                 "is_extended": bool(qs.extended_deadline),
-                "submission_count": 0,
-                "graded_count": 0,
+                "submission_count": sub_qs.count(),
+                "graded_count": sub_qs.filter(
+                    models.Q(graded_at__isnull=False) | models.Q(is_auto_graded=True)
+                ).count(),
             })
 
         # Sort all items chronologically by due_date

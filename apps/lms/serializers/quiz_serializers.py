@@ -177,8 +177,50 @@ class QuizListSerializer(serializers.ModelSerializer):
     calculated_total_points = serializers.IntegerField(read_only=True)
 
     is_locked = serializers.SerializerMethodField()
+    grades_published = serializers.SerializerMethodField()
     my_submission = serializers.SerializerMethodField()
     my_score = serializers.SerializerMethodField()
+
+    def _is_submission_disclosed(self, sub) -> bool:
+        from django.utils import timezone
+        quiz = sub.quiz
+        cohort = sub.cohort
+        sched = None
+        if quiz and cohort:
+            from apps.lms.models import CohortQuizSchedule
+            sched = CohortQuizSchedule.objects.filter(cohort=cohort, quiz=quiz).first()
+        if (quiz and getattr(quiz, "release_grades_immediately", False)) or (
+            sched and getattr(sched, "release_grades_immediately", False)
+        ):
+            return True
+        now = timezone.now()
+        effective_open = (sched and sched.open_date) or (quiz and quiz.open_date)
+        effective_deadline = (sched and (sched.extended_deadline or sched.deadline)) or (quiz and quiz.deadline)
+        if effective_open and effective_open > now:
+            return False
+        if effective_deadline and effective_deadline > now:
+            return False
+        if sched:
+            return bool(getattr(sched, "grades_published", False))
+        return False
+
+    def get_grades_published(self, obj):
+        if getattr(obj, "release_grades_immediately", False):
+            return True
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        cohort_param = request.query_params.get("cohort") or request.query_params.get("cohort_id") if request else None
+        if cohort_param and str(cohort_param) not in ("undefined", "null", "all", ""):
+            sched = obj.cohort_schedules.filter(cohort_id=cohort_param).first()
+            return bool(sched and (sched.grades_published or getattr(sched, "release_grades_immediately", False)))
+        if user and user.is_authenticated:
+            if user.role == UserRole.STUDENT:
+                enrolled = user.enrolled_cohorts.all()
+                return obj.cohort_schedules.filter(cohort__in=enrolled, grades_published=True).exists()
+            if user.role == UserRole.TUTOR:
+                assigned = user.assigned_cohorts.filter(is_active=True)
+                return obj.cohort_schedules.filter(cohort__in=assigned, grades_published=True).exists()
+        return obj.cohort_schedules.filter(grades_published=True).exists()
 
     def get_my_submission(self, obj):
         submissions_map = self.context.get("my_submissions_by_quiz")
@@ -187,13 +229,16 @@ class QuizListSerializer(serializers.ModelSerializer):
         sub = submissions_map.get(obj.id)
         if not sub:
             return None
+        disclosed = self._is_submission_disclosed(sub)
+        sub_status = "GRADED" if (sub.graded_at or sub.is_auto_graded) else "SUBMITTED"
         return {
             "id": str(sub.id),
-            "score": sub.score,
-            "feedback": sub.feedback,
-            "status": sub.status,
-            "submitted_at": sub.submitted_at.isoformat() if sub.submitted_at else None,
-            "is_passed": sub.is_passed,
+            "score": sub.score if disclosed else None,
+            "feedback": sub.feedback if disclosed else "",
+            "status": sub_status if disclosed else "SUBMITTED",
+            "submitted_at": sub.created_at.isoformat() if sub.created_at else None,
+            "is_passed": sub.is_passed if disclosed else None,
+            "is_grades_published": disclosed,
         }
 
     def get_my_score(self, obj):
@@ -201,7 +246,9 @@ class QuizListSerializer(serializers.ModelSerializer):
         if submissions_map is None:
             return None
         sub = submissions_map.get(obj.id)
-        return sub.score if sub else None
+        if not sub or not self._is_submission_disclosed(sub):
+            return None
+        return sub.score
 
     def get_is_locked(self, obj):
         unlocked_quiz_ids = self.context.get("unlocked_quiz_ids")
@@ -274,14 +321,14 @@ class QuizListSerializer(serializers.ModelSerializer):
             "open_date", "deadline", "closing_date", "allow_late_submission", "is_final_exam",
             "time_limit_minutes", "total_score",
             "calculated_total_points", "passing_score", "max_attempts",
-            "shuffle_questions", "is_published", "release_grades_immediately", "is_locked", "status", "question_count",
+            "shuffle_questions", "is_published", "release_grades_immediately", "grades_published", "is_locked", "status", "question_count",
             "rubric", "rubric_kinyarwanda", "rubric_french",
             "allow_tutor_scheduling", "allow_tutor_edit_instructions",
             "allow_tutor_edit_duration", "allow_tutor_edit_attempts",
             "created_by", "created_by_name", "created_by_detail", "created_at", "updated_at",
             "my_submission", "my_score",
         ]
-        read_only_fields = ["id", "status", "question_count", "calculated_total_points", "is_locked", "my_submission", "my_score", "created_at", "updated_at"]
+        read_only_fields = ["id", "status", "question_count", "calculated_total_points", "grades_published", "is_locked", "my_submission", "my_score", "created_at", "updated_at"]
 
 
 class QuizDetailSerializer(QuizListSerializer):
@@ -416,23 +463,24 @@ class QuizSubmissionSerializer(serializers.ModelSerializer):
             from apps.lms.models import CohortQuizSchedule
             sched = CohortQuizSchedule.objects.filter(cohort=cohort, quiz=quiz).first()
 
-        effective_open = (sched and sched.open_date) or (quiz and quiz.open_date)
-        effective_deadline = (sched and sched.deadline) or (quiz and quiz.deadline)
+        # Immediate release takes precedence when explicitly configured
+        if (quiz and getattr(quiz, "release_grades_immediately", False)) or (
+            sched and getattr(sched, "release_grades_immediately", False)
+        ):
+            return True
 
-        # Cannot release or disclose grades to students before open date or deadline has passed
+        effective_open = (sched and sched.open_date) or (quiz and quiz.open_date)
+        effective_deadline = (sched and (sched.extended_deadline or sched.deadline)) or (quiz and quiz.deadline)
+
+        # Cannot disclose manual-release grades before open date or effective deadline (including extensions)
         if effective_open and effective_open > now:
             return False
         if effective_deadline and effective_deadline > now:
             return False
 
-        if quiz and getattr(quiz, "release_grades_immediately", False):
-            return True
-        if sched and (getattr(sched, "release_grades_immediately", False) or getattr(sched, "grades_published", False)):
-            return True
-        elif quiz:
-            from apps.lms.models import CohortQuizSchedule
-            if CohortQuizSchedule.objects.filter(quiz=quiz, grades_published=True).exists():
-                return True
+        # Strictly scoped to this submission's cohort — never leak across cohorts
+        if sched:
+            return bool(getattr(sched, "grades_published", False))
         return False
 
     def get_graded_by_name(self, obj):
@@ -556,14 +604,18 @@ class QuizSubmissionSerializer(serializers.ModelSerializer):
         data = super().to_representation(instance)
         request = self.context.get("request")
         user = getattr(request, "user", None)
-        # Redact results for students if grades are not published or set to immediate release
-        if user and getattr(user, "role", None) == UserRole.STUDENT:
+        # Redact results for students/guests if grades are not published or set to immediate release
+        if user and getattr(user, "role", None) in (UserRole.STUDENT, UserRole.GUEST):
             is_published = data.get("is_grades_published", False)
             if not is_published:
                 data["score"] = None
                 data["percentage"] = None
                 data["is_passed"] = None
                 data["auto_score"] = None
+                data["is_grade_overridden"] = False
+                data["graded_by"] = None
+                data["graded_by_name"] = None
+                data["graded_at"] = None
                 data["question_breakdown"] = []
                 data["feedback"] = ""
         return data

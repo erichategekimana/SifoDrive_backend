@@ -12,7 +12,7 @@ from rest_framework.views import APIView
 
 from apps.accounts.constants import UserRole
 from apps.core.mixins import SuccessResponseMixin
-from apps.core.permissions import IsAdminLevel
+from apps.core.permissions import IsAdminLevel, IsTrainingAdminOrAbove
 from apps.examinations.serializers import AdminExamSerializer
 from apps.examinations.services import ExamService
 
@@ -24,6 +24,12 @@ class AdminExamListView(SuccessResponseMixin, APIView):
     - System Admin: full oversight.
     """
     permission_classes = [IsAuthenticated, IsAdminLevel]
+
+    def get_permissions(self):
+        # Everyone at admin level (incl. Board Reviewers) may read; only Training/System Admins may change.
+        if self.request.method not in ("GET", "HEAD", "OPTIONS"):
+            return [IsAuthenticated(), IsTrainingAdminOrAbove()]
+        return super().get_permissions()
 
     def get(self, request):
         search = request.query_params.get("search")
@@ -67,6 +73,12 @@ class AdminExamDetailView(SuccessResponseMixin, APIView):
     Retrieve, update, or delete an official Examination window.
     """
     permission_classes = [IsAuthenticated, IsAdminLevel]
+
+    def get_permissions(self):
+        # Everyone at admin level (incl. Board Reviewers) may read; only Training/System Admins may change.
+        if self.request.method not in ("GET", "HEAD", "OPTIONS"):
+            return [IsAuthenticated(), IsTrainingAdminOrAbove()]
+        return super().get_permissions()
 
     def get(self, request, pk):
         exam = ExamService.get_exam(str(pk))
@@ -126,6 +138,12 @@ class AdminExamTogglePublishView(SuccessResponseMixin, APIView):
     Toggle publish state of an Examination window.
     """
     permission_classes = [IsAuthenticated, IsAdminLevel]
+
+    def get_permissions(self):
+        # Everyone at admin level (incl. Board Reviewers) may read; only Training/System Admins may change.
+        if self.request.method not in ("GET", "HEAD", "OPTIONS"):
+            return [IsAuthenticated(), IsTrainingAdminOrAbove()]
+        return super().get_permissions()
 
     def post(self, request, pk):
         exam = ExamService.toggle_publish(str(pk))

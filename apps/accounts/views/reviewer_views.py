@@ -34,7 +34,10 @@ class ReviewerProfileView(SuccessResponseMixin, generics.RetrieveUpdateAPIView):
     serializer_class = ReviewerProfileSerializer
 
     def get_object(self):
-        return ReviewerService.get_or_create_profile(self.request.user)
+        # GET never writes; the profile row is only created on update.
+        if self.request.method in ("PUT", "PATCH"):
+            return ReviewerService.get_or_create_profile(self.request.user)
+        return ReviewerService.get_profile(self.request.user)
 
     def retrieve(self, request, *args, **kwargs):
         serializer = self.get_serializer(self.get_object())

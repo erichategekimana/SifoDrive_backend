@@ -166,5 +166,30 @@ class Cohort(BaseModel):
 
         if changed and save:
             self.save(update_fields=["status", "updated_at"])
+            if self.status == CohortStatus.ENDED:
+                self.close_active_schedules()
 
         return self.status
+
+    def close_active_schedules(self) -> tuple[int, int]:
+        """
+        Deactivate master schedules and cancel unstarted future sessions
+        belonging to this ended cohort, while preserving past/completed
+        sessions and attendance history.
+        """
+        from django.utils import timezone
+        from apps.live_classes.models import LiveClass, LiveClassSchedule, LiveClassStatus
+
+        cutoff_date = self.end_date or timezone.now().date()
+        closed_schedules = LiveClassSchedule.objects.filter(
+            cohort=self,
+            is_active=True,
+        ).update(is_active=False)
+
+        cancelled_sessions = LiveClass.objects.filter(
+            cohort=self,
+            status=LiveClassStatus.SCHEDULED,
+            scheduled_date__gt=cutoff_date,
+        ).update(status=LiveClassStatus.CANCELLED)
+
+        return closed_schedules, cancelled_sessions

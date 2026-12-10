@@ -52,9 +52,9 @@ class HelpTicketListCreateView(SuccessResponseMixin, generics.ListCreateAPIView)
         if is_admin:
             return HelpTicket.objects.all().select_related("user", "assigned_to", "forwarded_by")
         elif getattr(user, "is_tutor", False) or getattr(user, "role", "") == "TUTOR":
-            # Tutors see tickets created by themselves or addressed to TUTOR or assigned to them
+            # Tutors only see tickets they submitted or tickets explicitly forwarded/assigned to them by an Admin
             return HelpTicket.objects.filter(
-                Q(user=user) | Q(recipient_role=TicketRecipientRole.TUTOR) | Q(assigned_to=user)
+                Q(user=user) | Q(assigned_to=user)
             ).select_related("user", "assigned_to", "forwarded_by")
         elif getattr(user, "role", "") == "FINANCE_OFFICER":
             return HelpTicket.objects.filter(
@@ -95,12 +95,24 @@ class HelpTicketDetailView(SuccessResponseMixin, generics.RetrieveUpdateAPIView)
             return HelpTicket.objects.all().select_related("user", "assigned_to", "forwarded_by")
         elif getattr(user, "is_tutor", False) or getattr(user, "role", "") == "TUTOR":
             return HelpTicket.objects.filter(
-                Q(user=user) | Q(recipient_role=TicketRecipientRole.TUTOR) | Q(assigned_to=user)
+                Q(user=user) | Q(assigned_to=user)
             ).select_related("user", "assigned_to", "forwarded_by")
         return HelpTicket.objects.filter(user=user).select_related("user", "assigned_to", "forwarded_by")
 
     def patch(self, request, *args, **kwargs):
         ticket = self.get_object()
+        user = request.user
+        is_admin = (
+            user.is_staff
+            or getattr(user, "is_training_admin", False)
+            or getattr(user, "is_system_admin", False)
+            or getattr(user, "role", "") in ["TRAINING_ADMIN", "SYSTEM_ADMIN"]
+        )
+        if not is_admin and ticket.assigned_to_id != user.id:
+            return Response(
+                {"success": False, "message": "Only administrators or the assigned staff member can resolve this ticket."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         serializer = HelpTicketResolveSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         ticket.mark_resolved(
@@ -180,8 +192,7 @@ class HelpTicketStatusUpdateView(SuccessResponseMixin, APIView):
             or getattr(user, "role", "") in ["TRAINING_ADMIN", "SYSTEM_ADMIN"]
         )
         is_assignee = ticket.assigned_to_id == user.id
-        is_tutor = getattr(user, "is_tutor", False) or getattr(user, "role", "") == "TUTOR"
-        if not is_admin and not is_assignee and not (is_tutor and ticket.recipient_role == TicketRecipientRole.TUTOR):
+        if not is_admin and not is_assignee:
             return Response(
                 {"success": False, "message": "You are not authorized to update this ticket's status."},
                 status=status.HTTP_403_FORBIDDEN,
@@ -192,9 +203,14 @@ class HelpTicketStatusUpdateView(SuccessResponseMixin, APIView):
         data = serializer.validated_data
 
         assignee = None
-        if data.get("assigned_to"):
+        if data.get("assigned_to") and is_admin:
             from apps.accounts.models import User
-            assignee = User.objects.filter(id=data["assigned_to"]).first()
+            from apps.accounts.constants import UserRole
+            assignee = (
+                User.objects.filter(id=data["assigned_to"], is_active=True)
+                .filter(Q(is_staff=True) | Q(role__in=[UserRole.TUTOR, UserRole.TRAINING_ADMIN, UserRole.SYSTEM_ADMIN]))
+                .first()
+            )
 
         ticket.update_status(
             new_status=data["status"],
@@ -255,6 +271,18 @@ class SupportAssignableUsersView(SuccessResponseMixin, APIView):
     def get(self, request, *args, **kwargs):
         from apps.accounts.models import User
         from apps.accounts.constants import UserRole
+
+        user = request.user
+        is_allowed = (
+            user.is_staff
+            or user.is_superuser
+            or getattr(user, "role", "") in [UserRole.SYSTEM_ADMIN, UserRole.TRAINING_ADMIN, UserRole.TUTOR]
+        )
+        if not is_allowed:
+            return Response(
+                {"success": False, "message": "Only staff members can list assignable users."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
         users = (
             User.objects.filter(

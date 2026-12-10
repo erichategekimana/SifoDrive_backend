@@ -16,6 +16,9 @@ Endpoints:
 
 import logging
 
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.core.signing import BadSignature, SignatureExpired, TimestampSigner
 from rest_framework import generics, permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -23,6 +26,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.core.exceptions import PermissionDeniedException
 from apps.core.mixins import SuccessResponseMixin
+from apps.core.utils import normalize_phone_number
 
 from apps.accounts.serializers import (
     AcceptPrivacyPolicySerializer,
@@ -268,6 +272,201 @@ class PasswordChangeView(SuccessResponseMixin, APIView):
         request.user.set_password(new_password)
         request.user.save(update_fields=["password"])
         return self.success_response(message="Password updated successfully.")
+
+
+# ===========================================================================
+# FORGOT PASSWORD (3-STEP OTP RESET FLOW)
+# ===========================================================================
+
+_PASSWORD_RESET_SIGNER = TimestampSigner(salt="sifo-password-reset")
+_PASSWORD_RESET_TOKEN_MAX_AGE = 600  # 10 minutes
+
+
+class PasswordResetRequestView(SuccessResponseMixin, APIView):
+    """
+    POST /api/v1/auth/password/reset/request/
+    Step 1: Verify the phone number exists in the system and send a 6-digit SMS OTP.
+    """
+    permission_classes = [permissions.AllowAny]
+    throttle_scope = "otp"
+
+    def post(self, request, *args, **kwargs):
+        raw_phone = str(request.data.get("phone_number") or "").strip()
+        normalized = normalize_phone_number(raw_phone)
+        if not normalized:
+            return Response(
+                {
+                    "success": False,
+                    "error": {
+                        "code": "invalid_phone",
+                        "message": "Invalid phone number. Please enter a valid Rwandan number.",
+                    },
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        AuthService.request_otp(phone_number=normalized, purpose="PASSWORD_RESET")
+        return self.success_response(
+            data={
+                "phone_number": normalized,
+                "expires_in_minutes": getattr(settings, "OTP_EXPIRY_MINUTES", 10),
+            },
+            message="OTP sent to your phone. It expires in 10 minutes.",
+        )
+
+
+class PasswordResetVerifyView(SuccessResponseMixin, APIView):
+    """
+    POST /api/v1/auth/password/reset/verify/
+    Step 2: Verify the 6-digit OTP and issue a short-lived single-use reset token.
+    """
+    permission_classes = [permissions.AllowAny]
+    throttle_scope = "otp"
+
+    def post(self, request, *args, **kwargs):
+        raw_phone = str(request.data.get("phone_number") or "").strip()
+        otp_code = str(request.data.get("otp_code") or "").strip()
+        normalized = normalize_phone_number(raw_phone)
+
+        if not normalized:
+            return Response(
+                {
+                    "success": False,
+                    "error": {
+                        "code": "invalid_phone",
+                        "message": "Invalid phone number.",
+                    },
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not otp_code.isdigit() or len(otp_code) != 6:
+            return Response(
+                {
+                    "success": False,
+                    "error": {
+                        "code": "invalid_otp",
+                        "message": "Please enter the 6-digit verification code.",
+                    },
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        user = AuthService.verify_otp(
+            phone_number=normalized,
+            raw_otp=otp_code,
+            purpose="PASSWORD_RESET",
+        )
+        # Bind to the current password hash prefix so the token becomes invalid once used
+        token_payload = f"{user.id}:{user.password[:16]}"
+        reset_token = _PASSWORD_RESET_SIGNER.sign(token_payload)
+
+        return self.success_response(
+            data={
+                "reset_token": reset_token,
+                "phone_number": user.phone_number,
+            },
+            message="Verification code confirmed. You may now set a new password.",
+        )
+
+
+class PasswordResetConfirmView(SuccessResponseMixin, APIView):
+    """
+    POST /api/v1/auth/password/reset/confirm/
+    Step 3: Validate the single-use reset token and save the new password.
+    """
+    permission_classes = [permissions.AllowAny]
+    throttle_scope = "otp"
+
+    def post(self, request, *args, **kwargs):
+        reset_token = str(request.data.get("reset_token") or "").strip()
+        new_password = str(request.data.get("new_password") or "")
+        confirm_password = str(request.data.get("confirm_password") or "")
+
+        if not reset_token:
+            return Response(
+                {
+                    "success": False,
+                    "error": {
+                        "code": "invalid_token",
+                        "message": "Reset session is missing. Please restart the password reset flow.",
+                    },
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if len(new_password) < 8:
+            return Response(
+                {
+                    "success": False,
+                    "error": {
+                        "code": "weak_password",
+                        "message": "New password must be at least 8 characters.",
+                    },
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if new_password != confirm_password:
+            return Response(
+                {
+                    "success": False,
+                    "error": {
+                        "code": "password_mismatch",
+                        "message": "Passwords do not match.",
+                    },
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            unsigned = _PASSWORD_RESET_SIGNER.unsign(
+                reset_token, max_age=_PASSWORD_RESET_TOKEN_MAX_AGE
+            )
+            user_id, pwd_prefix = unsigned.split(":", 1)
+        except SignatureExpired:
+            return Response(
+                {
+                    "success": False,
+                    "error": {
+                        "code": "token_expired",
+                        "message": "Your reset session expired. Please request a new code.",
+                    },
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        except (BadSignature, ValueError):
+            return Response(
+                {
+                    "success": False,
+                    "error": {
+                        "code": "invalid_token",
+                        "message": "Invalid reset session. Please request a new code.",
+                    },
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        User = get_user_model()
+        user = User.objects.filter(id=user_id).first()
+        if not user or user.password[:16] != pwd_prefix:
+            return Response(
+                {
+                    "success": False,
+                    "error": {
+                        "code": "invalid_token",
+                        "message": "This reset link has already been used or is no longer valid.",
+                    },
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        user.set_password(new_password)
+        user.save(update_fields=["password"])
+        logger.info("Password reset completed | user_id=%s", user.id)
+        return self.success_response(
+            message="Password reset successfully. You can now log in with your new password."
+        )
 
 
 class ActiveSessionsView(SuccessResponseMixin, APIView):

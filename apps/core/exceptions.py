@@ -361,6 +361,13 @@ def custom_exception_handler(exc, context) -> Response | None:
             "EXCEPTION_HANDLER": "apps.core.exceptions.custom_exception_handler"
         }
     """
+    # Convert Django's core ValidationError into DRF ValidationError so it returns 400 cleanly
+    from django.core.exceptions import ValidationError as DjangoValidationError
+
+    if isinstance(exc, DjangoValidationError):
+        detail = exc.message_dict if hasattr(exc, "message_dict") else exc.messages
+        exc = ValidationError(detail)
+
     response = drf_default_handler(exc, context)
 
     if response is None:

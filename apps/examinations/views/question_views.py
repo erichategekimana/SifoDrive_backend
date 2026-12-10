@@ -10,7 +10,7 @@ from rest_framework.views import APIView
 from apps.accounts.constants import UserRole
 from apps.core.mixins import SuccessResponseMixin
 from apps.core.pagination import StandardResultsPagination
-from apps.core.permissions import IsAdminLevel
+from apps.core.permissions import IsAdminLevel, IsTrainingAdminOrAbove
 from apps.examinations.serializers import AdminQuizQuestionSerializer
 from apps.lms.models import QuizQuestion
 
@@ -127,6 +127,12 @@ class AdminQuestionBankListView(SuccessResponseMixin, generics.ListCreateAPIView
     New questions cannot be added directly to the restricted bank.
     """
     permission_classes = [IsAuthenticated, IsAdminLevel]
+
+    def get_permissions(self):
+        # Everyone at admin level (incl. Board Reviewers) may read; only Training/System Admins may change.
+        if self.request.method not in ("GET", "HEAD", "OPTIONS"):
+            return [IsAuthenticated(), IsTrainingAdminOrAbove()]
+        return super().get_permissions()
     serializer_class = AdminQuizQuestionSerializer
     pagination_class = StandardResultsPagination
 
@@ -181,6 +187,12 @@ class AdminQuestionBankDetailView(SuccessResponseMixin, generics.RetrieveUpdateD
     Deletions are forbidden on this restricted official repository.
     """
     permission_classes = [IsAuthenticated, IsAdminLevel]
+
+    def get_permissions(self):
+        # Everyone at admin level (incl. Board Reviewers) may read; only Training/System Admins may change.
+        if self.request.method not in ("GET", "HEAD", "OPTIONS"):
+            return [IsAuthenticated(), IsTrainingAdminOrAbove()]
+        return super().get_permissions()
     serializer_class = AdminQuizQuestionSerializer
     queryset = QuizQuestion.objects.filter(is_deleted=False)
 

@@ -4,6 +4,7 @@ apps/lms/serializers/activity_serializers.py
 Serializers for tutor cohort activities and student submissions.
 """
 
+from decimal import Decimal
 from rest_framework import serializers
 from apps.live_classes.models import Cohort
 from apps.lms.models import CohortActivity, StudentActivitySubmission
@@ -199,7 +200,35 @@ class StudentActivitySubmissionSerializer(serializers.ModelSerializer):
     def get_attachment_url(self, obj):
         return self.get_attachment_file(obj)
 
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        from apps.accounts.constants import UserRole
+        from django.utils import timezone
+
+        act = getattr(instance, "activity", None)
+        if user and getattr(user, "role", None) in (UserRole.STUDENT, UserRole.GUEST) and act:
+            immediate = bool(getattr(act, "release_grades_immediately", False))
+            now = timezone.now()
+            dates_pending = bool(
+                (act.open_date and act.open_date > now) or (act.due_date and act.due_date > now)
+            )
+            disclosed = immediate or (bool(act.grades_published) and not dates_pending)
+            data["is_score_published"] = disclosed
+            if not disclosed:
+                data["score"] = None
+                data["tutor_feedback"] = ""
+                if data.get("status") == "GRADED":
+                    data["status"] = "SUBMITTED"
+                data["graded_by"] = None
+                data["graded_by_name"] = None
+                data["graded_at"] = None
+        else:
+            data["is_score_published"] = True
+        return data
+
 
 class GradeSubmissionPayloadSerializer(serializers.Serializer):
-    score = serializers.DecimalField(max_digits=5, decimal_places=2, required=True)
+    score = serializers.DecimalField(max_digits=5, decimal_places=2, min_value=Decimal("0"), required=True)
     feedback = serializers.CharField(required=False, allow_blank=True, default="")

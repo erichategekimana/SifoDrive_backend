@@ -50,7 +50,13 @@ class LiveClassListCreateView(SuccessResponseMixin, generics.ListCreateAPIView):
 
     def get_queryset(self):
         user = self.request.user
+        today = date.today()
         qs = LiveClass.objects.select_related("cohort", "tutor", "module", "lesson").all()
+        # Exclude unstarted future sessions belonging to ended cohorts (keep past/completed sessions explorable)
+        qs = qs.exclude(
+            Q(status=LiveClassStatus.SCHEDULED)
+            & (Q(cohort__status="ended") | Q(cohort__end_date__lt=today))
+        )
 
         # Role filtering
         if user.role == UserRole.STUDENT:
@@ -75,8 +81,11 @@ class LiveClassListCreateView(SuccessResponseMixin, generics.ListCreateAPIView):
 
         # Query param filters
         status_param = self.request.query_params.get("status")
+        include_cancelled = str(self.request.query_params.get("include_cancelled", "")).lower() in ("true", "1")
         if status_param:
             qs = qs.filter(status=status_param.upper())
+        elif not include_cancelled:
+            qs = qs.exclude(status=LiveClassStatus.CANCELLED)
 
         cohort_param = self.request.query_params.get("cohort")
         if cohort_param:
@@ -85,6 +94,14 @@ class LiveClassListCreateView(SuccessResponseMixin, generics.ListCreateAPIView):
         date_param = self.request.query_params.get("date")
         if date_param:
             qs = qs.filter(scheduled_date=date_param)
+
+        month_param = self.request.query_params.get("month")
+        if month_param and len(month_param) == 7 and "-" in month_param:
+            try:
+                y_str, m_str = month_param.split("-", 1)
+                qs = qs.filter(scheduled_date__year=int(y_str), scheduled_date__month=int(m_str))
+            except ValueError:
+                pass
 
         is_past_param = self.request.query_params.get("upcoming")
         if is_past_param and is_past_param.lower() in ["true", "1"]:
@@ -148,7 +165,14 @@ class LiveClassScheduleListCreateView(SuccessResponseMixin, generics.ListCreateA
 
     def get_queryset(self):
         user = self.request.user
+        today = date.today()
         qs = LiveClassSchedule.objects.select_related("cohort", "tutor", "created_by").filter(is_active=True)
+
+        include_ended = str(self.request.query_params.get("include_ended", "")).lower() in ("true", "1")
+        if not include_ended:
+            qs = qs.exclude(
+                Q(cohort__status="ended") | Q(cohort__end_date__lt=today)
+            )
 
         # Role filtering
         if user.role == UserRole.STUDENT:
@@ -261,6 +285,27 @@ class LiveClassScheduleDetailView(SuccessResponseMixin, APIView):
             return self.error_response("Schedule not found.", status_code=404)
 
 
+def _is_live_class_admin(user) -> bool:
+    return bool(
+        user.is_superuser
+        or user.role in (UserRole.SYSTEM_ADMIN, UserRole.TRAINING_ADMIN)
+    )
+
+
+def _assert_tutor_can_access_live_class(user, live_class: LiveClass) -> None:
+    """Ensure a tutor only accesses/mutates live classes they lead or cohorts they are assigned to."""
+    if _is_live_class_admin(user):
+        return
+    if user.role == UserRole.TUTOR:
+        owns_class = live_class.tutor_id == user.id
+        owns_cohort = bool(
+            live_class.cohort_id
+            and user.assigned_cohorts.filter(id=live_class.cohort_id).exists()
+        )
+        if not owns_class and not owns_cohort:
+            raise PermissionDenied("You are not assigned to this live class or cohort.")
+
+
 class LiveClassDetailView(SuccessResponseMixin, generics.RetrieveUpdateDestroyAPIView):
     """
     GET: View full session details, resources, and Google Meet URL.
@@ -283,6 +328,16 @@ class LiveClassDetailView(SuccessResponseMixin, generics.RetrieveUpdateDestroyAP
         if self.request.method in ["PATCH", "PUT"]:
             return LiveClassCreateUpdateSerializer
         return LiveClassDetailSerializer
+
+    def get_object(self):
+        obj = super().get_object()
+        user = self.request.user
+        if user.role == UserRole.TUTOR:
+            _assert_tutor_can_access_live_class(user, obj)
+        elif user.role == UserRole.STUDENT and obj.cohort_id:
+            if not user.enrolled_cohorts.filter(id=obj.cohort_id).exists():
+                raise PermissionDenied("You are not enrolled in this class cohort.")
+        return obj
 
     def update(self, request, *args, **kwargs):
         partial = kwargs.pop("partial", True)
@@ -349,8 +404,7 @@ class LiveClassStartView(SuccessResponseMixin, APIView):
             return Response({"detail": "Live class not found."}, status=status.HTTP_404_NOT_FOUND)
 
         user = request.user
-        if user.role == UserRole.TUTOR and live_class.tutor and live_class.tutor != user:
-            raise PermissionDenied("You are not the designated tutor for this live class.")
+        _assert_tutor_can_access_live_class(user, live_class)
 
         updated_class = LiveClassService.start_session(live_class, tutor=user)
         return self.success_response(
@@ -371,6 +425,8 @@ class LiveClassEndView(SuccessResponseMixin, APIView):
             live_class = LiveClass.objects.get(pk=pk)
         except LiveClass.DoesNotExist:
             return Response({"detail": "Live class not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        _assert_tutor_can_access_live_class(request.user, live_class)
 
         serializer = LiveClassEndSessionSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -494,6 +550,9 @@ class LiveClassDirectRecordingCreateView(SuccessResponseMixin, APIView):
                 recording_url="",
             )
             if cohort_id:
+                if user.role == UserRole.TUTOR and not _is_live_class_admin(user):
+                    if not user.assigned_cohorts.filter(id=cohort_id).exists():
+                        raise PermissionDenied("You are not assigned to this cohort.")
                 awaiting_query = awaiting_query.filter(cohort_id=cohort_id)
             elif user.role == UserRole.TUTOR:
                 tutor_cohort_ids = list(user.assigned_cohorts.filter(is_active=True).values_list("id", flat=True))
@@ -507,6 +566,7 @@ class LiveClassDirectRecordingCreateView(SuccessResponseMixin, APIView):
         if class_id:
             try:
                 live_class = LiveClass.objects.get(pk=class_id)
+                _assert_tutor_can_access_live_class(user, live_class)
                 live_class.recording_url = recording_url
                 if request.data.get("title"):
                     live_class.title = request.data["title"].strip()
@@ -542,6 +602,9 @@ class LiveClassDirectRecordingCreateView(SuccessResponseMixin, APIView):
         cohort_id = request.data.get("cohort") or request.data.get("cohort_id")
         cohort = None
         if cohort_id:
+            if user.role == UserRole.TUTOR and not _is_live_class_admin(user):
+                if not user.assigned_cohorts.filter(id=cohort_id).exists():
+                    raise PermissionDenied("You are not assigned to this cohort.")
             cohort = Cohort.objects.filter(id=cohort_id).first()
         elif user.role == UserRole.TUTOR:
             cohort = user.assigned_cohorts.filter(is_active=True).first()

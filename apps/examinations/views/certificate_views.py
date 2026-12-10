@@ -5,7 +5,7 @@ from rest_framework.views import APIView
 
 from apps.core.mixins import SuccessResponseMixin
 from apps.core.pagination import StandardResultsPagination
-from apps.core.permissions import IsAdminLevel, IsSystemAdmin
+from apps.core.permissions import IsAdminLevel, IsStudent, IsSystemAdmin
 from apps.examinations.models import Certificate, CertificateTemplate
 from apps.examinations.serializers import (
     CertificateSerializer,
@@ -40,6 +40,23 @@ class AdminCertificateDetailView(SuccessResponseMixin, generics.RetrieveAPIView)
     permission_classes = [IsAuthenticated, IsAdminLevel]
     serializer_class = CertificateSerializer
     queryset = Certificate.objects.all()
+
+
+class StudentCertificateListView(SuccessResponseMixin, generics.ListAPIView):
+    """Lists published, valid certificates belonging to the authenticated student."""
+    permission_classes = [IsAuthenticated, IsStudent]
+    serializer_class = CertificateSerializer
+
+    def get_queryset(self):
+        return (
+            Certificate.objects.filter(
+                student=self.request.user,
+                exam_session__is_published=True,
+                is_valid=True,
+            )
+            .select_related("exam_session")
+            .order_by("-created_at")
+        )
 
 
 class AdminCertificateTemplateListView(SuccessResponseMixin, APIView):

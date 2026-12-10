@@ -6,9 +6,26 @@ from apps.examinations.models.choices import ExamSessionStatus
 
 class ExamSession(BaseModel):
     """A single exam attempt by a student, guest, or enterprise examinee."""
-    TRACKS = [('B2C', 'Personal (Remote)'), ('B2B', 'Enterprise Lab')]
+    TRACKS = [
+        ('STUDENT', 'Student (Proctored)'),
+        ('GUEST', 'Guest (Account)'),
+        ('PUBLIC', 'Public (Phone)'),
+        ('B2B', 'Enterprise Lab'),
+        ('B2C', 'Personal (Legacy)'),
+    ]
+    #: Tracks that go through the Board → Training → System review pipeline.
+    REVIEWED_TRACKS = ('STUDENT', 'B2B', 'B2C')
 
-    student = models.ForeignKey('accounts.User', on_delete=models.CASCADE, related_name='exam_sessions')
+    # Public candidates may sit exams with only a verified phone number (no account).
+    student = models.ForeignKey(
+        'accounts.User',
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='exam_sessions',
+    )
+    candidate_phone = models.CharField(_('Candidate Phone'), max_length=32, blank=True, default='', db_index=True)
+    candidate_name = models.CharField(_('Candidate Name'), max_length=255, blank=True, default='')
     exam = models.ForeignKey(
         'examinations.Exam',
         on_delete=models.SET_NULL,
@@ -25,7 +42,7 @@ class ExamSession(BaseModel):
         related_name='exam_sessions',
         verbose_name=_('Enrolled Cohort'),
     )
-    track = models.CharField(_('Track'), max_length=5, choices=TRACKS, default='B2C')
+    track = models.CharField(_('Track'), max_length=10, choices=TRACKS, default='STUDENT', db_index=True)
     status = models.CharField(
         _('Status'),
         max_length=25,
@@ -39,8 +56,18 @@ class ExamSession(BaseModel):
     score = models.PositiveSmallIntegerField(_('Score'), null=True, blank=True)
     total_questions = models.PositiveSmallIntegerField(_('Total Questions'), default=20)
     passed = models.BooleanField(_('Passed'), null=True, blank=True)
+    duration_minutes = models.PositiveSmallIntegerField(_('Duration (min)'), default=20)
+    launch_token_claimed = models.BooleanField(_('Launch Token Claimed'), default=False)
+
+    # ── Proctoring ──────────────────────────────────────────────────────────────
     device_fingerprint = models.CharField(_('Device Fingerprint'), max_length=200, blank=True)
+    ip_address = models.GenericIPAddressField(_('IP Address'), null=True, blank=True)
+    user_agent = models.CharField(_('User Agent'), max_length=300, blank=True, default='')
+    identity_image = models.ImageField(_('Identity Selfie'), upload_to='proctoring/identity/%Y/%m/', null=True, blank=True)
+    preflight_checks = models.JSONField(_('Pre-flight Checks'), default=dict, blank=True)
     violation_count = models.PositiveSmallIntegerField(_('Violation Count'), default=0)
+    integrity_score = models.PositiveSmallIntegerField(_('Integrity Score'), default=100)
+    last_heartbeat_at = models.DateTimeField(_('Last Heartbeat'), null=True, blank=True)
 
     # ── Review Pipeline Stage Tracking ──────────────────────────────────────────
     # Stage 1: Board Reviewer
@@ -96,9 +123,18 @@ class ExamSession(BaseModel):
     class Meta(BaseModel.Meta):
         app_label = 'examinations'
         verbose_name = _('Exam Session')
+        indexes = [
+            models.Index(fields=['track', 'status']),
+            models.Index(fields=['exam', 'student']),
+        ]
 
     def __str__(self):
-        return f'Exam [{self.track}] — {self.student.phone_number} — {self.status}'
+        who = self.candidate_phone or (self.student.phone_number if self.student_id else '—')
+        return f'Exam [{self.track}] — {who} — {self.status}'
+
+    @property
+    def requires_review(self) -> bool:
+        return self.track in self.REVIEWED_TRACKS
 
     @property
     def passing_score(self) -> int:
@@ -132,17 +168,51 @@ class SessionQuestion(BaseModel):
 
 
 class ProctoringEvent(BaseModel):
-    """Records a proctoring event (snapshot, violation, blur, etc.) during B2C exams."""
+    """Records a proctoring event (snapshot, violation, blur, etc.) during an exam."""
     EVENT_TYPES = [
-        ('SNAPSHOT', 'Scheduled Webcam Snapshot'),
-        ('ANOMALY_SNAPSHOT', 'Anomaly-Triggered Snapshot'),
-        ('WINDOW_BLUR', 'Window Lost Focus'),
-        ('TAB_SWITCH', 'Tab Switch Detected'),
-        ('FULLSCREEN_EXIT', 'Fullscreen Exited'),
-        ('MOBILE_BLOCKED', 'Mobile Device Blocked'),
+        ('SNAPSHOT', 'Webcam Snapshot'),
+        ('SCREEN_CAPTURE', 'Screen Capture'),
+        ('ANOMALY_SNAPSHOT', 'Anomaly Snapshot'),
+        ('IDENTITY_CHECK', 'Identity Check'),
+        ('HEARTBEAT', 'Heartbeat'),
         ('SESSION_START', 'Session Started'),
         ('SESSION_END', 'Session Ended'),
+        ('WINDOW_BLUR', 'Window Lost Focus'),
+        ('TAB_SWITCH', 'Tab Switch'),
+        ('FULLSCREEN_EXIT', 'Fullscreen Exited'),
+        ('COPY_PASTE', 'Copy / Paste Attempt'),
+        ('DEVTOOLS_OPEN', 'Developer Tools'),
+        ('CAMERA_DISCONNECTED', 'Camera Disconnected'),
+        ('MIC_MUTED', 'Microphone Lost'),
+        ('AUDIO_ANOMALY', 'Audio Anomaly'),
+        ('SCREEN_SHARE_STOPPED', 'Screen Share Stopped'),
+        ('FACE_MISSING', 'Face Not Visible'),
+        ('MULTIPLE_FACES', 'Multiple Faces'),
+        ('IP_CHANGE', 'IP Address Changed'),
+        ('DEVICE_CHANGE', 'Device Changed'),
+        ('MOBILE_BLOCKED', 'Mobile Device Blocked'),
     ]
+
+    #: Server-side violation weights (points deducted from the 100-point integrity score).
+    #: Anything not listed here is informational and never counts as a violation.
+    VIOLATION_WEIGHTS = {
+        'TAB_SWITCH': 5,
+        'WINDOW_BLUR': 3,
+        'FULLSCREEN_EXIT': 5,
+        'COPY_PASTE': 4,
+        'DEVTOOLS_OPEN': 8,
+        'CAMERA_DISCONNECTED': 10,
+        'MIC_MUTED': 6,
+        'AUDIO_ANOMALY': 3,
+        'SCREEN_SHARE_STOPPED': 10,
+        'FACE_MISSING': 6,
+        'MULTIPLE_FACES': 10,
+        'IP_CHANGE': 8,
+        'DEVICE_CHANGE': 8,
+        'MOBILE_BLOCKED': 10,
+    }
+    #: Event types that may legitimately carry an image.
+    EVIDENCE_TYPES = ('SNAPSHOT', 'SCREEN_CAPTURE', 'ANOMALY_SNAPSHOT', 'IDENTITY_CHECK')
     session = models.ForeignKey(ExamSession, on_delete=models.CASCADE, related_name='proctoring_events')
     event_type = models.CharField(_('Event Type'), max_length=30, choices=EVENT_TYPES, db_index=True)
     snapshot_image = models.ImageField(_('Snapshot'), upload_to='proctoring/snapshots/%Y/%m/', null=True, blank=True)

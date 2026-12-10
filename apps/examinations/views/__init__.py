@@ -27,6 +27,7 @@ from apps.examinations.views.certificate_views import (
     AdminCertificateTemplateDetailView,
     AdminCertificateTemplateListView,
     PublicCertificateVerifyView,
+    StudentCertificateListView,
 )
 from apps.examinations.views.exam_views import (
     AdminExamAuditView,
@@ -60,6 +61,7 @@ __all__ = [
     "AdminCertificateTemplateListView",
     "AdminCertificateTemplateDetailView",
     "PublicCertificateVerifyView",
+    "StudentCertificateListView",
     "AdminQuestionBankListView",
     "AdminQuestionBankEditAccessView",
     "AdminQuestionBankDetailView",
