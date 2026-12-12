@@ -319,9 +319,78 @@ def _is_candidate_authorized(request, phone: str) -> bool:
 # Student Scheduled Examination Endpoints
 # ──────────────────────────────────────────────────────────────────────────────
 
+class StudentIdentityVerifyView(SuccessResponseMixin, APIView):
+    """Validates candidate identity / ID card snapshot clarity, lighting, and structure."""
+    permission_classes = [IsAuthenticated, IsStudent]
+
+    def post(self, request):
+        img = (request.data.get("selfie_image") or "").strip()
+        ok, err_msg, metrics = _validate_identity_photo(img)
+        if not ok:
+            return self.error_response(
+                code="INVALID_IDENTITY_PHOTO",
+                message=err_msg,
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+        return self.success_response(
+            data={"valid": True, "metrics": metrics},
+            message="Identity photo verified.",
+        )
+
+
+def _validate_identity_photo(raw_data: str):
+    """Validate identity / ID photo for resolution, lighting, sharpness, and structured regions."""
+    import base64
+    from io import BytesIO
+    from PIL import Image, ImageFilter, ImageStat
+
+    if not raw_data:
+        return False, "Identity photo is required.", {}
+    b64 = raw_data.split(",", 1)[1] if "," in raw_data else raw_data
+    try:
+        decoded = base64.b64decode(b64, validate=True)
+        with Image.open(BytesIO(decoded)) as img:
+            img = img.convert("RGB")
+            w, h = img.size
+            if w < 320 or h < 240:
+                return False, "Image resolution is too low. Move closer to the camera.", {}
+            gray = img.convert("L")
+            stat = ImageStat.Stat(gray)
+            mean_luma = stat.mean[0]
+            luma_std = stat.stddev[0]
+            if mean_luma < 25:
+                return False, "Image is too dark or camera is covered. Improve lighting and uncover your camera.", {}
+            if mean_luma > 245:
+                return False, "Image is overexposed. Reduce glare and try again.", {}
+            if luma_std < 12:
+                return False, "Image lacks detail or is blank. Hold your face/ID clearly in the frame.", {}
+
+            edges = gray.filter(ImageFilter.FIND_EDGES)
+            edge_stat = ImageStat.Stat(edges)
+            edge_mean = edge_stat.mean[0]
+            edge_std = edge_stat.stddev[0]
+            if edge_mean < 3.5 or edge_std < 6.0:
+                return False, "Image is blurry or out of focus. Hold steady so photo, names, and numbers are clear.", {}
+
+            # Check 3x2 grid edge distribution for basic document/subject structure
+            active_cells = 0
+            cw, ch = w // 3, h // 2
+            for row in range(2):
+                for col in range(3):
+                    cell = edges.crop((col * cw, row * ch, (col + 1) * cw, (row + 1) * ch))
+                    if ImageStat.Stat(cell).mean[0] >= 2.5:
+                        active_cells += 1
+            if active_cells < 2:
+                return False, "ID card or face is not clearly visible. Center it in the frame and try again.", {}
+
+            return True, "", {"brightness": round(mean_luma, 1), "sharpness": round(edge_mean, 1), "cells": active_cells}
+    except Exception:
+        return False, "Invalid image data. Please capture a clear photo.", {}
+
+
 class StudentExamListView(SuccessResponseMixin, APIView):
     """Lists official scheduled exams available to the authenticated student."""
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsStudent]
 
     def get(self, request):
         exams = ExamEngineService.list_student_available_exams(request.user)
@@ -351,17 +420,33 @@ class StudentExamStartView(SuccessResponseMixin, APIView):
                 status_code=status.HTTP_404_NOT_FOUND,
             )
 
-        if exam.get("exam_type") != "STUDENT" or not exam.get("is_published"):
+        if exam.get("exam_type") != "STUDENT" or not exam.get("is_published") or exam.get("status") != "PUBLISHED":
             return self.error_response(
                 code="EXAM_NOT_AVAILABLE",
                 message="This examination is not available.",
                 status_code=status.HTTP_403_FORBIDDEN,
             )
-        enrolled = {str(c.id) for c in request.user.enrolled_cohorts.all()}
+        today = timezone.now().date()
+        active_cohorts = (
+            request.user.enrolled_cohorts.filter(is_active=True)
+            .exclude(status="ended")
+            .filter(Q(end_date__isnull=True) | Q(end_date__gte=today))
+        )
+        enrolled = {str(c.id) for c in active_cohorts}
         if not enrolled or (exam.get("cohort_id") and str(exam["cohort_id"]) not in enrolled):
             return self.error_response(
                 code="NOT_ENROLLED",
-                message="You are not enrolled for this examination.",
+                message="You are not enrolled in an active cohort for this examination.",
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
+
+        from apps.accounts.services.student_service import StudentService
+        elig = StudentService.check_exam_eligibility(request.user)
+        if not elig.get("eligible"):
+            return self.error_response(
+                code="EXAM_INELIGIBLE",
+                message="You do not meet the requirements to sit this official examination.",
+                details={"reasons": elig.get("reasons", [])},
                 status_code=status.HTTP_403_FORBIDDEN,
             )
 
@@ -393,7 +478,7 @@ class StudentExamStartView(SuccessResponseMixin, APIView):
             return self.error_response(
                 code="ATTEMPT_LIMIT_REACHED",
                 message="You have already completed your 1 permitted attempt for this examination window.",
-                errors={"attempt_id": existing_attempt.get("id"), "status": existing_attempt.get("status")},
+                details={"attempt_id": existing_attempt.get("id"), "status": existing_attempt.get("status")},
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -405,35 +490,72 @@ class StudentExamStartView(SuccessResponseMixin, APIView):
         if open_date_str:
             try:
                 open_dt = datetime.fromisoformat(open_date_str.replace("Z", "+00:00"))
-                if now < open_dt:
+            except ValueError:
+                return self.error_response(
+                    code="EXAM_INVALID_WINDOW",
+                    message="Examination schedule window is invalid.",
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                )
+            if now < open_dt:
+                return self.error_response(
+                    code="EXAM_NOT_OPEN",
+                    message="This examination window has not opened yet.",
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                )
+
+        if closing_date_str or exam.get("due_date"):
+            close_candidates = []
+            for raw_dt in (closing_date_str, exam.get("due_date")):
+                if not raw_dt:
+                    continue
+                try:
+                    close_candidates.append(datetime.fromisoformat(raw_dt.replace("Z", "+00:00")))
+                except ValueError:
                     return self.error_response(
-                        code="EXAM_NOT_OPEN",
-                        message="This examination window has not opened yet.",
+                        code="EXAM_INVALID_WINDOW",
+                        message="Examination schedule window is invalid.",
                         status_code=status.HTTP_400_BAD_REQUEST,
                     )
-            except Exception:
-                pass
+            if close_candidates and now > min(close_candidates):
+                return self.error_response(
+                    code="EXAM_CLOSED",
+                    message="This examination window is closed.",
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                )
 
-        if closing_date_str:
-            try:
-                close_dt = datetime.fromisoformat(closing_date_str.replace("Z", "+00:00"))
-                if now > close_dt:
-                    return self.error_response(
-                        code="EXAM_CLOSED",
-                        message="This examination window is closed.",
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                    )
-            except Exception:
-                pass
-
-        # Create new 20-min session with 20 randomly pulled domain questions
-        session = ExamEngineService.start_exam_session(
-            student=request.user,
-            exam_id=str(exam_id),
-            track="STUDENT",
-            duration_minutes=20,
-            request_meta=_request_meta(request),
-        )
+        from django.db import transaction
+        from apps.accounts.models import User
+        if not (data.get("selfie_image") or "").strip():
+            return self.error_response(
+                code="SELFIE_REQUIRED",
+                message="An identity verification selfie is required to start a proctored examination.",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+        ok_id, err_id, _ = _validate_identity_photo(data.get("selfie_image", ""))
+        if not ok_id:
+            return self.error_response(
+                code="INVALID_IDENTITY_PHOTO",
+                message=err_id,
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+        with transaction.atomic():
+            list(User.objects.select_for_update().filter(pk=request.user.pk).values_list("pk", flat=True))
+            locked_attempt = ExamEngineService.get_student_attempt_for_exam(student_id, str(exam_id))
+            if locked_attempt:
+                return self.error_response(
+                    code="ATTEMPT_LIMIT_REACHED",
+                    message="You have already completed your 1 permitted attempt for this examination window.",
+                    details={"attempt_id": locked_attempt.get("id"), "status": locked_attempt.get("status")},
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                )
+            # Create new 20-min session with 20 randomly pulled domain questions
+            session = ExamEngineService.start_exam_session(
+                student=request.user,
+                exam_id=str(exam_id),
+                track="STUDENT",
+                duration_minutes=20,
+                request_meta=_request_meta(request),
+            )
 
         # Record pre-flight selfie and diagnostics
         selfie = data.get("selfie_image")
@@ -487,7 +609,8 @@ class CandidateSessionDetailView(SuccessResponseMixin, APIView):
                 )
             session = ExamEngineService.get_session(str(session_id)) or session
 
-        # Check if active session expired
+        # Check if active session expired (never mutate DB inside GET)
+        is_expired = False
         if session.get("status") == "ACTIVE":
             now = timezone.now()
             expires_at_str = session.get("expires_at", "")
@@ -495,13 +618,15 @@ class CandidateSessionDetailView(SuccessResponseMixin, APIView):
                 try:
                     exp = datetime.fromisoformat(expires_at_str.replace("Z", "+00:00"))
                     if now > exp:
-                        ExamEngineService.grade_session(str(session_id))
-                        session = ExamEngineService.get_session(str(session_id))
+                        is_expired = True
                 except Exception:
                     pass
 
         # An ACTIVE session never exposes results or the answer key, whatever the query string says.
-        if session.get("status") != ExamSessionStatus.ACTIVE:
+        if is_expired:
+            formatted = _format_results_session(session, reveal=False)
+            formatted["status"] = "EXPIRED"
+        elif session.get("status") != ExamSessionStatus.ACTIVE:
             formatted = _format_results_session(session, reveal=_results_visible(session, request))
         else:
             formatted = _format_active_session(session)
@@ -539,7 +664,7 @@ class CandidateSessionAnswerView(SuccessResponseMixin, APIView):
             return self.error_response(
                 code="VALIDATION_ERROR",
                 message="Invalid answer submission.",
-                errors=serializer.errors,
+                details=serializer.errors,
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -592,12 +717,21 @@ class CandidateSessionProctorEventView(SuccessResponseMixin, APIView):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
+        raw_meta = data.get("metadata", {})
+        if isinstance(raw_meta, str):
+            import json
+            try:
+                raw_meta = json.loads(raw_meta)
+            except Exception:
+                raw_meta = {}
+
         try:
             event = ExamEngineService.record_proctoring_event(
                 session_id=str(session_id),
                 event_type=data["event_type"],
                 snapshot_image=data.get("snapshot_image", ""),
-                metadata=data.get("metadata", {}),
+                media_file=data.get("media_file"),
+                metadata=raw_meta if isinstance(raw_meta, dict) else {},
                 request_meta=_request_meta(request),
             )
             return self.success_response(

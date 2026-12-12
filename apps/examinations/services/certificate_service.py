@@ -118,6 +118,9 @@ class CertificateService:
         """
         cls.ensure_default_templates()
 
+        if not session.passed:
+            raise ValueError("Cannot generate a certificate for a failed examination session.")
+
         # Check existing certificate
         if hasattr(session, "certificate") and session.certificate:
             return session.certificate

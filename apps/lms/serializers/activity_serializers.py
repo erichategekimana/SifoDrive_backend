@@ -85,8 +85,8 @@ class CohortActivitySerializer(serializers.ModelSerializer):
         return obj.attachment.url
 
     def validate(self, attrs):
-        # Fallback description if blank
-        if not attrs.get("description"):
+        # Fallback description if blank on creation (do not overwrite omitted description on partial PATCH)
+        if (not self.partial or "description" in attrs) and not attrs.get("description"):
             attrs["description"] = (
                 self.initial_data.get("instructions")
                 or self.initial_data.get("description")
@@ -108,12 +108,12 @@ class CohortActivitySerializer(serializers.ModelSerializer):
 
         # Validate activity_type choices
         valid_act_types = {"ASSIGNMENT", "PRACTICAL_DRILL", "CASE_STUDY", "DISCUSSION", "READING_EXERCISE"}
-        if attrs.get("activity_type") not in valid_act_types:
+        if (not self.partial or "activity_type" in attrs) and attrs.get("activity_type") not in valid_act_types:
             attrs["activity_type"] = "ASSIGNMENT"
 
         # Validate submission_type choices
         valid_sub_types = {"FILE_UPLOAD", "TEXT_RESPONSE", "PRACTICAL_EVALUATION", "NONE"}
-        if attrs.get("submission_type") not in valid_sub_types:
+        if (not self.partial or "submission_type" in attrs) and attrs.get("submission_type") not in valid_sub_types:
             attrs["submission_type"] = "TEXT_RESPONSE"
 
         # Ensure allowed_submission_methods is a list if received as a serialized string

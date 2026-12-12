@@ -47,9 +47,12 @@ class RecordQuizAttemptSerializer(serializers.Serializer):
 class ProgressSummarySerializer(serializers.Serializer):
     """Response schema for ProgressService.get_progress_summary()."""
 
-    total_lessons     = serializers.IntegerField()
-    completed_lessons = serializers.IntegerField()
-    overall_pct       = serializers.FloatField()
-    foundational_pct  = serializers.FloatField()
-    is_exam_eligible  = serializers.BooleanField()
-    time_spent_hours  = serializers.FloatField()
+    total_lessons       = serializers.IntegerField()
+    completed_lessons   = serializers.IntegerField()
+    overall_pct         = serializers.FloatField()
+    progress_percentage = serializers.FloatField()
+    foundational_pct    = serializers.FloatField()
+    is_exam_eligible    = serializers.BooleanField()
+    time_spent_hours    = serializers.FloatField()
+    quizzes_taken       = serializers.IntegerField(default=0)
+    average_quiz_score  = serializers.FloatField(default=0.0)

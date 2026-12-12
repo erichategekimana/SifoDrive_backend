@@ -418,7 +418,10 @@ class ExamEngineService:
                     "id": str(e.id),
                     "session_id": str(s.id),
                     "event_type": e.event_type,
+                    "severity": e.severity,
+                    "sequence_number": e.sequence_number,
                     "snapshot_image": _file_url(e.snapshot_image),
+                    "media_file": _file_url(e.media_file),
                     "metadata": e.metadata or {},
                     "is_violation": e.is_violation,
                     "created_at": _iso(e.created_at),
@@ -465,7 +468,14 @@ class ExamEngineService:
         exam = Exam.objects.select_related("cohort").filter(id=exam_id).first() if exam_id else None
         cohort = exam.cohort if exam and exam.cohort_id else None
         if cohort is None and user is not None and track in ExamSession.REVIEWED_TRACKS:
-            cohort = user.enrolled_cohorts.filter(is_active=True).first() or user.enrolled_cohorts.first()
+            today = timezone.now().date()
+            cohort = (
+                user.enrolled_cohorts.filter(is_active=True)
+                .exclude(status="ended")
+                .filter(Q(end_date__isnull=True) | Q(end_date__gte=today))
+                .order_by("-start_date")
+                .first()
+            )
 
         with transaction.atomic():
             session = ExamSession.objects.create(
@@ -644,11 +654,13 @@ class ExamEngineService:
 
     @classmethod
     def record_heartbeat(cls, session_id: str) -> Dict[str, Any]:
-        """Liveness ping. Updates ``last_heartbeat_at`` without storing a row."""
+        """Liveness ping. Updates ``last_heartbeat_at`` while session is active and unexpired."""
         session = ExamSession.objects.filter(id=session_id).first()
         if not session:
             raise ValueError(f"Exam session {session_id} not found.")
         now = timezone.now()
+        if session.status != ExamSessionStatus.ACTIVE or (session.expires_at and now > session.expires_at):
+            return {"status": session.status, "time_remaining_seconds": 0}
         ExamSession.objects.filter(id=session.id).update(last_heartbeat_at=now)
         remaining = max(0, int((session.expires_at - now).total_seconds())) if session.expires_at else 0
         return {"status": session.status, "time_remaining_seconds": remaining}
@@ -659,6 +671,7 @@ class ExamEngineService:
         session_id: str,
         event_type: str,
         snapshot_image: str = "",
+        media_file: Any = None,
         metadata: Optional[Dict[str, Any]] = None,
         request_meta: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
@@ -686,13 +699,23 @@ class ExamEngineService:
                 raise ValueError(f"Session is not active (status '{session.status}').")
 
             now = timezone.now()
+            if session.expires_at and now > session.expires_at:
+                raise ValueError("Examination session has expired.")
             proctored = session.requires_review
             weight = ProctoringEvent.VIOLATION_WEIGHTS.get(event_type, 0)
-            is_violation = proctored and weight > 0
+            is_violation = proctored and (weight > 0 or event_type in ProctoringEvent.FLAG_MEDIA_TYPES)
+            if is_violation:
+                severity = "FLAG"
+            elif event_type in ProctoringEvent.ATTENTION_TYPES:
+                severity = "ATTENTION"
+            else:
+                severity = "INFO"
+
+            seq_num = session.proctoring_events.count()
 
             # Hard cap on stored rows; violations are always kept.
-            if not is_violation and session.proctoring_events.count() >= MAX_EVENTS_PER_SESSION:
-                return {"event_type": event_type, "is_violation": False, "stored": False}
+            if not is_violation and seq_num >= MAX_EVENTS_PER_SESSION:
+                return {"event_type": event_type, "severity": severity, "is_violation": False, "stored": False}
 
             clean_meta = metadata if isinstance(metadata, dict) else {}
             if len(json.dumps(clean_meta, default=str)) > MAX_METADATA_CHARS:
@@ -705,11 +728,16 @@ class ExamEngineService:
             event = ProctoringEvent(
                 session=session,
                 event_type=event_type,
+                severity=severity,
+                sequence_number=seq_num,
                 metadata=clean_meta,
                 is_violation=is_violation,
             )
             if image_file:
                 event.snapshot_image.save(image_file.name, image_file, save=False)
+            if proctored and media_file and (event_type in ProctoringEvent.EVIDENCE_TYPES or is_violation):
+                if getattr(media_file, "size", 0) <= 25 * 1024 * 1024:
+                    event.media_file.save(getattr(media_file, "name", "clip.webm"), media_file, save=False)
             event.save()
 
             updates: Dict[str, Any] = {"last_heartbeat_at": now}
@@ -727,8 +755,11 @@ class ExamEngineService:
             "id": str(event.id),
             "session_id": str(session.id),
             "event_type": event_type,
+            "severity": severity,
+            "sequence_number": seq_num,
             "is_violation": is_violation,
             "snapshot_image": _file_url(event.snapshot_image),
+            "media_file": _file_url(event.media_file),
             "created_at": _iso(event.created_at),
             "violation_count": session.violation_count,
             "integrity_score": session.integrity_score,
@@ -826,11 +857,21 @@ class ExamEngineService:
         Score and pass/fail are hidden until the result is PUBLISHED.
         """
         from apps.examinations.services.exam_service import ExamService
+        from apps.accounts.services.student_service import StudentService
 
-        enrolled = {str(c.id) for c in student.enrolled_cohorts.all()} if hasattr(student, "enrolled_cohorts") else set()
+        today = timezone.now().date()
+        active_cohorts = (
+            student.enrolled_cohorts.filter(is_active=True)
+            .exclude(status="ended")
+            .filter(Q(end_date__isnull=True) | Q(end_date__gte=today))
+            if hasattr(student, "enrolled_cohorts")
+            else None
+        )
+        enrolled = {str(c.id) for c in active_cohorts} if active_cohorts is not None else set()
         if not enrolled:
-            return []  # not enrolled in any cohort -> no official exams
+            return []  # not enrolled in any active non-ended cohort -> no official exams
 
+        elig = StudentService.check_exam_eligibility(student)
         now = timezone.now()
         results = []
         for exam in ExamService.list_exams(exam_type="STUDENT", status="PUBLISHED"):
@@ -844,30 +885,43 @@ class ExamEngineService:
                 except Exception:
                     return None
 
-            open_dt, close_dt = _parse(exam.get("open_date")), _parse(exam.get("closing_date"))
+            open_dt = _parse(exam.get("open_date"))
+            close_candidates = [d for d in (_parse(exam.get("closing_date")), _parse(exam.get("due_date"))) if d]
+            close_dt = min(close_candidates) if close_candidates else None
             is_upcoming = bool(open_dt and now < open_dt)
             is_closed = bool(close_dt and now > close_dt)
             is_open = not is_upcoming and not is_closed
 
             attempt = cls.get_student_attempt_for_exam(str(student.id), str(exam["id"]))
+            is_expired = False
             if attempt and attempt["status"] == ExamSessionStatus.ACTIVE:
                 exp = _parse(attempt.get("expires_at"))
                 if exp and now > exp:
-                    attempt = cls.grade_session(attempt["id"])
+                    is_expired = True
 
             published = bool(attempt and attempt["status"] == ExamSessionStatus.PUBLISHED)
             remaining = 0
-            if attempt and attempt["status"] == ExamSessionStatus.ACTIVE:
+            if attempt and attempt["status"] == ExamSessionStatus.ACTIVE and not is_expired:
                 exp = _parse(attempt.get("expires_at"))
                 remaining = max(0, int((exp - now).total_seconds())) if exp else 0
 
+            effective_status = (
+                "EXPIRED"
+                if is_expired
+                else (attempt["status"] if attempt else "NOT_STARTED")
+            )
             item = dict(exam)
             item["window_status"] = "UPCOMING" if is_upcoming else ("CLOSED" if is_closed else "OPEN")
-            item["can_start"] = is_open and (not attempt or attempt["status"] == ExamSessionStatus.ACTIVE)
+            item["eligibility"] = elig
+            item["can_start"] = (
+                is_open
+                and bool(elig.get("eligible"))
+                and (not attempt or (attempt["status"] == ExamSessionStatus.ACTIVE and not is_expired))
+            )
             item["attempt"] = {
                 "has_attempt": bool(attempt),
                 "attempt_id": attempt["id"] if attempt else None,
-                "status": attempt["status"] if attempt else "NOT_STARTED",
+                "status": effective_status,
                 "score": attempt["score"] if published else None,
                 "passed": attempt["passed"] if published else None,
                 "total_questions": 20,

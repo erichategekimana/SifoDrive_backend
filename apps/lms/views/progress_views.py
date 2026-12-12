@@ -58,6 +58,12 @@ class MarkLessonCompleteView(SuccessResponseMixin, APIView):
             raise NotFound("Lesson not found.")
         if not ContentGateService.can_access_lesson(request.user, lesson):
             raise PermissionDenied("You do not have access to this lesson.")
+        if lesson.lesson_type == "QUIZ":
+            return self.error_response(
+                code="QUIZ_REQUIRES_SUBMISSION",
+                message="Quizzes must be completed by passing the quiz assessment.",
+                status_code=400,
+            )
         progress = ProgressService.mark_lesson_complete(
             student=request.user,
             lesson=lesson,

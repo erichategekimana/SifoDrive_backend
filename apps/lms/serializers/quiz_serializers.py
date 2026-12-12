@@ -301,15 +301,7 @@ class QuizListSerializer(serializers.ModelSerializer):
                     "role": creator.role,
                 }
             else:
-                data["created_by_detail"] = {
-                    "id": "admin-staff",
-                    "phone_number": "+250788111222",
-                    "first_name": "Eric",
-                    "last_name": "Hategekimana",
-                    "full_name": "Eric Hategekimana",
-                    "username": "Eric Hategekimana",
-                    "role": "TRAINING_ADMIN",
-                }
+                data["created_by_detail"] = None
         return data
 
     class Meta:

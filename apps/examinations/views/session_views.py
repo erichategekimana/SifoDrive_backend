@@ -12,7 +12,8 @@ but only student/B2B sessions ever enter the review pipeline.
 
 import logging
 
-from django.db.models import Q
+from django.db.models import Avg, Count, Q
+from django.db.models.functions import TruncDate
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
@@ -20,7 +21,7 @@ from rest_framework.views import APIView
 from apps.core.mixins import SuccessResponseMixin
 from apps.core.pagination import StandardResultsPagination
 from apps.core.permissions import IsAdminLevel, IsSystemAdmin
-from apps.examinations.models import ExamSession
+from apps.examinations.models import ExamSession, ProctoringEvent
 from apps.examinations.serializers import (
     AdminExamPublishSerializer,
     AdminExamSessionDetailSerializer,
@@ -47,7 +48,7 @@ class AdminExamSessionListView(SuccessResponseMixin, APIView):
 
     def get(self, request):
         params = request.query_params
-        cohort_id = params.get("cohort_id")
+        cohort_id = params.get("cohort_id") or params.get("cohort")
         stage = params.get("stage") or params.get("status")
         track = params.get("track")
         exam_type = params.get("exam_type")
@@ -61,10 +62,21 @@ class AdminExamSessionListView(SuccessResponseMixin, APIView):
         if cohort_id and cohort_id != "ALL":
             qs = qs.filter(cohort_id=cohort_id)
         if stage and stage.upper() != "ALL":
-            qs = qs.filter(status=stage.upper())
+            st = stage.upper()
+            if st == "BOARD_REVIEW":
+                qs = qs.filter(status__in=("BOARD_REVIEW", "SUBMITTED", "FLAGGED"))
+            elif st == "PUBLISHED":
+                qs = qs.filter(Q(status="PUBLISHED") | Q(is_published=True))
+            else:
+                qs = qs.filter(status=st)
         if track and track.upper() != "ALL":
             t = track.upper()
-            qs = qs.filter(track__in=TRACK_GROUPS[t]) if t in TRACK_GROUPS else qs.filter(track=t)
+            if t in TRACK_GROUPS:
+                qs = qs.filter(track__in=TRACK_GROUPS[t])
+            elif t == "STUDENT":
+                qs = qs.filter(track__in=("STUDENT", "B2C"))
+            else:
+                qs = qs.filter(track=t)
         if exam_type and exam_type.upper() != "ALL":
             qs = qs.filter(track__in=TRACK_GROUPS["STUDENT_GROUP" if exam_type.upper() == "STUDENT" else "PUBLIC_GROUP"])
         if flagged_param in ("1", "true"):
@@ -252,4 +264,124 @@ class AdminExamPublishView(SuccessResponseMixin, APIView):
             code="INVALID_PAYLOAD",
             message="Provide session_id, session_ids or cohort_id.",
             status_code=status.HTTP_400_BAD_REQUEST,
+        )
+
+
+class AdminExamAnalyticsView(SuccessResponseMixin, APIView):
+    """Aggregate student and public exam statistics for Board Reviewer & Admin oversight."""
+    permission_classes = [IsAuthenticated, IsAdminLevel]
+
+    @staticmethod
+    def _summarize_group(qs):
+        submitted = qs.filter(score__isnull=False)
+        agg = submitted.aggregate(
+            submitted_count=Count("id"),
+            passed_count=Count("id", filter=Q(passed=True)),
+            failed_count=Count("id", filter=Q(passed=False)),
+            avg_score=Avg("score"),
+        )
+        sub_count = agg["submitted_count"] or 0
+        passed_count = agg["passed_count"] or 0
+        flagged_count = qs.filter(Q(status="FLAGGED") | Q(violation_count__gt=0)).count()
+        total_count = qs.count()
+        return {
+            "total": total_count,
+            "submitted": sub_count,
+            "passed": passed_count,
+            "failed": agg["failed_count"] or 0,
+            "pass_rate": round((passed_count / sub_count) * 100, 1) if sub_count else 0.0,
+            "avg_score": round(float(agg["avg_score"]), 1) if agg["avg_score"] is not None else 0.0,
+            "flagged": flagged_count,
+            "flagged_rate": round((flagged_count / total_count) * 100, 1) if total_count else 0.0,
+        }
+
+    def get(self, request):
+        date_from = (request.query_params.get("date_from") or "").strip()
+        date_to = (request.query_params.get("date_to") or "").strip()
+
+        base_qs = ExamSession.objects.all()
+        if date_from:
+            base_qs = base_qs.filter(created_at__date__gte=date_from)
+        if date_to:
+            base_qs = base_qs.filter(created_at__date__lte=date_to)
+
+        student_qs = base_qs.filter(track__in=TRACK_GROUPS["STUDENT_GROUP"])
+        public_qs = base_qs.filter(track__in=TRACK_GROUPS["PUBLIC_GROUP"])
+
+        stage_counts = {
+            "board_review": student_qs.filter(status__in=("BOARD_REVIEW", "SUBMITTED")).count(),
+            "flagged": student_qs.filter(status="FLAGGED").count(),
+            "training_review": student_qs.filter(status="TRAINING_REVIEW").count(),
+            "system_review": student_qs.filter(status="SYSTEM_REVIEW").count(),
+            "approved": student_qs.filter(status="APPROVED").count(),
+            "published": student_qs.filter(Q(status="PUBLISHED") | Q(is_published=True)).count(),
+            "rejected": student_qs.filter(status="REJECTED").count(),
+        }
+
+        violation_qs = ProctoringEvent.objects.filter(is_violation=True)
+        if date_from:
+            violation_qs = violation_qs.filter(session__created_at__date__gte=date_from)
+        if date_to:
+            violation_qs = violation_qs.filter(session__created_at__date__lte=date_to)
+
+        top_violations = [
+            {"event_type": row["event_type"], "count": row["count"]}
+            for row in violation_qs.values("event_type").annotate(count=Count("id")).order_by("-count")[:8]
+        ]
+
+        cohorts = []
+        cohort_rows = (
+            student_qs.filter(cohort__isnull=False)
+            .values("cohort_id", "cohort__name")
+            .annotate(
+                total_count=Count("id"),
+                submitted_count=Count("id", filter=Q(score__isnull=False)),
+                passed_count=Count("id", filter=Q(passed=True)),
+                flagged_count=Count("id", filter=Q(violation_count__gt=0)),
+                avg_score=Avg("score"),
+            )
+            .order_by("-total_count")[:10]
+        )
+        for row in cohort_rows:
+            sub = row["submitted_count"] or 0
+            pas = row["passed_count"] or 0
+            cohorts.append({
+                "cohort_id": str(row["cohort_id"]),
+                "cohort_name": row["cohort__name"],
+                "total": row["total_count"],
+                "passed": pas,
+                "pass_rate": round((pas / sub) * 100, 1) if sub else 0.0,
+                "flagged": row["flagged_count"] or 0,
+                "avg_score": round(float(row["avg_score"]), 1) if row["avg_score"] is not None else 0.0,
+            })
+
+        return self.success_response(
+            data={
+                "overall": self._summarize_group(base_qs),
+                "student": self._summarize_group(student_qs),
+                "public": self._summarize_group(public_qs),
+                "stage_counts": stage_counts,
+                "top_violations": top_violations,
+                "cohorts": cohorts,
+                "daily_trend": [
+                    {
+                        "date": row["day"].isoformat(),
+                        "total": row["total_count"],
+                        "passed": row["passed_count"],
+                        "student": row["student_count"],
+                        "public": row["public_count"],
+                    }
+                    for row in (
+                        base_qs.annotate(day=TruncDate("created_at"))
+                        .values("day")
+                        .annotate(
+                            total_count=Count("id"),
+                            passed_count=Count("id", filter=Q(passed=True)),
+                            student_count=Count("id", filter=Q(track__in=TRACK_GROUPS["STUDENT_GROUP"])),
+                            public_count=Count("id", filter=Q(track__in=TRACK_GROUPS["PUBLIC_GROUP"])),
+                        )
+                        .order_by("day")
+                    )[:30]
+                ],
+            }
         )

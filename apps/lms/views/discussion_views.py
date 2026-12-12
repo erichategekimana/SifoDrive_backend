@@ -39,8 +39,17 @@ class CourseDiscussionListCreateView(SuccessResponseMixin, APIView):
 
     permission_classes = [IsAuthenticated]
 
+    def _ensure_course_access(self, user, course):
+        if is_user_tutor_or_admin(user):
+            return
+        from apps.lms.services import ContentGateService
+        from rest_framework.exceptions import PermissionDenied
+        if not ContentGateService.get_visible_courses(user).filter(id=course.id).exists():
+            raise PermissionDenied("You do not have access to this course's discussions.")
+
     def get(self, request, course_id, *args, **kwargs):
         course = get_object_or_404(Course, id=course_id, is_deleted=False)
+        self._ensure_course_access(request.user, course)
 
         is_moderator = is_user_tutor_or_admin(request.user)
         topic_filter = Q(course=course, is_deleted=False)
@@ -62,6 +71,7 @@ class CourseDiscussionListCreateView(SuccessResponseMixin, APIView):
 
     def post(self, request, course_id, *args, **kwargs):
         course = get_object_or_404(Course, id=course_id, is_deleted=False)
+        self._ensure_course_access(request.user, course)
 
         serializer = DiscussionTopicCreateSerializer(data=request.data)
         if not serializer.is_valid():

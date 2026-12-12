@@ -150,8 +150,9 @@ class Cohort(BaseModel):
         occupied = self.effective_occupied_seats
 
         if self.end_date and self.end_date < today:
-            if self.status != CohortStatus.ENDED:
+            if self.status != CohortStatus.ENDED or self.is_active:
                 self.status = CohortStatus.ENDED
+                self.is_active = False
                 changed = True
         elif self.status == CohortStatus.OPEN and occupied >= self.max_capacity:
             self.status = CohortStatus.CLOSED
@@ -165,7 +166,7 @@ class Cohort(BaseModel):
             changed = True
 
         if changed and save:
-            self.save(update_fields=["status", "updated_at"])
+            self.save(update_fields=["status", "is_active", "updated_at"])
             if self.status == CohortStatus.ENDED:
                 self.close_active_schedules()
 

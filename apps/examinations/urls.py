@@ -10,6 +10,7 @@ from apps.examinations.views import (
     AdminCertificateListView,
     AdminCertificateTemplateDetailView,
     AdminCertificateTemplateListView,
+    AdminExamAnalyticsView,
     AdminExamAuditView,
     AdminExamDetailView,
     AdminExamListView,
@@ -38,6 +39,7 @@ from apps.examinations.views import (
     StudentCertificateListView,
     StudentExamListView,
     StudentExamStartView,
+    StudentIdentityVerifyView,
 )
 
 app_name = "examinations"
@@ -53,6 +55,7 @@ urlpatterns = [
     path("admin/sessions/<uuid:pk>/", AdminExamSessionDetailView.as_view(), name="admin_session_detail"),
     path("admin/sessions/<uuid:session_id>/action/", AdminExamStageActionView.as_view(), name="admin_session_action"),
     path("admin/sessions/publish/", AdminExamPublishView.as_view(), name="admin_sessions_publish"),
+    path("admin/analytics/", AdminExamAnalyticsView.as_view(), name="admin_exam_analytics"),
 
     # ── Certificates Registry & Template Customizer ─────────────────────────
     path("admin/certificates/", AdminCertificateListView.as_view(), name="admin_certificates_list"),
@@ -71,6 +74,7 @@ urlpatterns = [
     # ── Student Scheduled Examination Endpoints ─────────────────────────────
     path("student/exams/", StudentExamListView.as_view(), name="student_exams_list"),
     path("student/exams/<uuid:exam_id>/start/", StudentExamStartView.as_view(), name="student_exam_start"),
+    path("student/verify-identity/", StudentIdentityVerifyView.as_view(), name="student_verify_identity"),
     path("student/certificates/", StudentCertificateListView.as_view(), name="student_certificates_list"),
 
     # ── Candidate Active Session Execution & Proctoring (Shared) ───────────

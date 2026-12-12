@@ -50,18 +50,22 @@ class LessonListSerializer(serializers.ModelSerializer):
     question_count = serializers.IntegerField(read_only=True)
     content_count  = serializers.IntegerField(read_only=True)
     content_types  = serializers.SerializerMethodField()
+    is_completed   = serializers.SerializerMethodField()
 
     class Meta:
         model = Lesson
         fields = [
             "id", "title", "lesson_type", "sort_order",
             "duration_minutes", "is_free_preview", "is_student_only", "is_outside_resource",
-            "question_count", "content_count", "content_types",
+            "question_count", "content_count", "content_types", "is_completed",
         ]
-        read_only_fields = ["id", "question_count", "content_count", "content_types"]
+        read_only_fields = ["id", "question_count", "content_count", "content_types", "is_completed"]
 
     def get_content_types(self, obj):
         return list(obj.contents.values_list("content_type", flat=True).distinct())
+
+    def get_is_completed(self, obj):
+        return _is_lesson_completed(self.context, obj)
 
 
 class LessonDetailSerializer(serializers.ModelSerializer):
@@ -71,6 +75,7 @@ class LessonDetailSerializer(serializers.ModelSerializer):
     question_count   = serializers.IntegerField(read_only=True)
     contents         = LessonContentSerializer(many=True, read_only=True)
     content_count    = serializers.IntegerField(read_only=True)
+    is_completed     = serializers.SerializerMethodField()
 
     class Meta:
         model = Lesson
@@ -80,10 +85,29 @@ class LessonDetailSerializer(serializers.ModelSerializer):
             "road_sign", "road_sign_detail",
             "duration_minutes",
             "is_free_preview", "is_student_only", "is_outside_resource",
-            "question_count", "contents", "content_count",
+            "question_count", "contents", "content_count", "is_completed",
             "created_at", "updated_at",
         ]
-        read_only_fields = ["id", "created_at", "updated_at", "question_count", "content_count"]
+        read_only_fields = ["id", "created_at", "updated_at", "question_count", "content_count", "is_completed"]
+
+    def get_is_completed(self, obj):
+        return _is_lesson_completed(self.context, obj)
+
+
+def _is_lesson_completed(context, obj) -> bool:
+    """Return True if the authenticated student has completed `obj`."""
+    request = context.get("request") if context else None
+    user = getattr(request, "user", None)
+    if not user or not user.is_authenticated:
+        return False
+    completed_ids = context.get("_completed_lesson_ids")
+    if completed_ids is None:
+        from apps.lms.models import StudentProgress
+        completed_ids = set(
+            StudentProgress.objects.filter(student=user, is_completed=True).values_list("lesson_id", flat=True)
+        )
+        context["_completed_lesson_ids"] = completed_ids
+    return obj.id in completed_ids
 
 
 class LessonWriteSerializer(serializers.ModelSerializer):

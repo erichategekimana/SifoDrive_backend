@@ -51,8 +51,8 @@ class HelpTicketListCreateView(SuccessResponseMixin, generics.ListCreateAPIView)
         )
         if is_admin:
             return HelpTicket.objects.all().select_related("user", "assigned_to", "forwarded_by")
-        elif getattr(user, "is_tutor", False) or getattr(user, "role", "") == "TUTOR":
-            # Tutors only see tickets they submitted or tickets explicitly forwarded/assigned to them by an Admin
+        elif getattr(user, "is_tutor", False) or getattr(user, "role", "") in ("TUTOR", "BOARD_REVIEWER"):
+            # Tutors and Board Reviewers see tickets they submitted or tickets forwarded/assigned to them by an Admin
             return HelpTicket.objects.filter(
                 Q(user=user) | Q(assigned_to=user)
             ).select_related("user", "assigned_to", "forwarded_by")
@@ -93,7 +93,7 @@ class HelpTicketDetailView(SuccessResponseMixin, generics.RetrieveUpdateAPIView)
         )
         if is_admin:
             return HelpTicket.objects.all().select_related("user", "assigned_to", "forwarded_by")
-        elif getattr(user, "is_tutor", False) or getattr(user, "role", "") == "TUTOR":
+        elif getattr(user, "is_tutor", False) or getattr(user, "role", "") in ("TUTOR", "BOARD_REVIEWER"):
             return HelpTicket.objects.filter(
                 Q(user=user) | Q(assigned_to=user)
             ).select_related("user", "assigned_to", "forwarded_by")
@@ -208,7 +208,7 @@ class HelpTicketStatusUpdateView(SuccessResponseMixin, APIView):
             from apps.accounts.constants import UserRole
             assignee = (
                 User.objects.filter(id=data["assigned_to"], is_active=True)
-                .filter(Q(is_staff=True) | Q(role__in=[UserRole.TUTOR, UserRole.TRAINING_ADMIN, UserRole.SYSTEM_ADMIN]))
+                .filter(Q(is_staff=True) | Q(role__in=[UserRole.TUTOR, UserRole.BOARD_REVIEWER, UserRole.TRAINING_ADMIN, UserRole.SYSTEM_ADMIN]))
                 .first()
             )
 
@@ -290,7 +290,7 @@ class SupportAssignableUsersView(SuccessResponseMixin, APIView):
             )
             .filter(
                 Q(is_staff=True)
-                | Q(role__in=[UserRole.TUTOR, UserRole.TRAINING_ADMIN, UserRole.SYSTEM_ADMIN])
+                | Q(role__in=[UserRole.TUTOR, UserRole.BOARD_REVIEWER, UserRole.TRAINING_ADMIN, UserRole.SYSTEM_ADMIN])
             )
             .order_by("first_name", "last_name")
         )

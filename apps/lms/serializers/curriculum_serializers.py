@@ -119,6 +119,7 @@ class CourseListSerializer(serializers.ModelSerializer):
     lesson_count = serializers.IntegerField(read_only=True)
     curriculum_title = serializers.CharField(source="curriculum.title", read_only=True, default=None)
     curriculum_code = serializers.CharField(source="curriculum.code", read_only=True, default=None)
+    progress_percentage = serializers.SerializerMethodField()
 
     class Meta:
         model = Course
@@ -128,10 +129,13 @@ class CourseListSerializer(serializers.ModelSerializer):
             "description", "description_kinyarwanda", "thumbnail",
             "estimated_hours", "sort_order",
             "is_published", "published_at",
-            "module_count", "lesson_count",
+            "module_count", "lesson_count", "progress_percentage",
             "homepage_data",
         ]
-        read_only_fields = ["id", "published_at", "module_count", "lesson_count"]
+        read_only_fields = ["id", "published_at", "module_count", "lesson_count", "progress_percentage"]
+
+    def get_progress_percentage(self, obj):
+        return _get_course_progress_pct(self.context, obj)
 
 
 class CourseDetailSerializer(serializers.ModelSerializer):
@@ -142,6 +146,7 @@ class CourseDetailSerializer(serializers.ModelSerializer):
     lesson_count = serializers.IntegerField(read_only=True)
     curriculum_title = serializers.CharField(source="curriculum.title", read_only=True, default=None)
     curriculum_code = serializers.CharField(source="curriculum.code", read_only=True, default=None)
+    progress_percentage = serializers.SerializerMethodField()
 
     class Meta:
         model = Course
@@ -152,16 +157,19 @@ class CourseDetailSerializer(serializers.ModelSerializer):
             "estimated_hours", "sort_order",
             "is_published", "published_at", "published_by",
             "created_by", "updated_by",
-            "module_count", "lesson_count",
+            "module_count", "lesson_count", "progress_percentage",
             "modules", "homepage_data",
             "created_at", "updated_at",
         ]
         read_only_fields = [
             "id", "published_at", "published_by",
             "created_by", "updated_by",
-            "module_count", "lesson_count",
+            "module_count", "lesson_count", "progress_percentage",
             "created_at", "updated_at",
         ]
+
+    def get_progress_percentage(self, obj):
+        return _get_course_progress_pct(self.context, obj)
 
     def get_modules(self, obj):
         request = self.context.get("request")
@@ -229,7 +237,19 @@ class CurriculumDetailSerializer(serializers.ModelSerializer):
 
     course_count = serializers.IntegerField(read_only=True)
     published_course_count = serializers.IntegerField(read_only=True)
-    courses = CourseListSerializer(many=True, read_only=True)
+    courses = serializers.SerializerMethodField()
+
+    def get_courses(self, obj):
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        if user and user.is_authenticated:
+            from apps.accounts.constants import UserRole
+            if getattr(user, "role", None) in (UserRole.SYSTEM_ADMIN, UserRole.TRAINING_ADMIN, UserRole.TUTOR):
+                qs = obj.courses.filter(is_deleted=False).order_by("sort_order", "title")
+                return CourseListSerializer(qs, many=True, context=self.context).data
+        from apps.lms.services import ContentGateService
+        qs = ContentGateService.get_visible_courses(user).filter(curriculum=obj).order_by("sort_order", "title")
+        return CourseListSerializer(qs, many=True, context=self.context).data
 
     class Meta:
         model = Curriculum
@@ -255,3 +275,16 @@ class CurriculumWriteSerializer(serializers.ModelSerializer):
             "title", "title_kinyarwanda", "code", "description",
             "description_kinyarwanda", "thumbnail", "sort_order",
         ]
+
+
+def _get_course_progress_pct(context, obj) -> float:
+    """Return completion percentage for an authenticated student on `obj`."""
+    request = context.get("request") if context else None
+    user = getattr(request, "user", None)
+    if not user or not user.is_authenticated:
+        return 0.0
+    from apps.accounts.constants import UserRole
+    if getattr(user, "role", None) != UserRole.STUDENT:
+        return 0.0
+    from apps.lms.services import ProgressService
+    return round(ProgressService.get_overall_completion(user, course=obj) * 100, 1)

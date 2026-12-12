@@ -20,6 +20,7 @@ from apps.examinations.views.candidate_views import (
     PublicExamStartView,
     StudentExamListView,
     StudentExamStartView,
+    StudentIdentityVerifyView,
 )
 from apps.examinations.views.certificate_views import (
     AdminCertificateDetailView,
@@ -41,6 +42,7 @@ from apps.examinations.views.question_views import (
     AdminQuestionBankListView,
 )
 from apps.examinations.views.session_views import (
+    AdminExamAnalyticsView,
     AdminExamPublishView,
     AdminExamSessionDetailView,
     AdminExamSessionListView,
@@ -49,6 +51,7 @@ from apps.examinations.views.session_views import (
 
 __all__ = [
     "AdminExamListView",
+    "AdminExamAnalyticsView",
     "AdminExamDetailView",
     "AdminExamAuditView",
     "AdminExamTogglePublishView",
@@ -67,6 +70,7 @@ __all__ = [
     "AdminQuestionBankDetailView",
     "StudentExamListView",
     "StudentExamStartView",
+    "StudentIdentityVerifyView",
     "CandidateSessionDetailView",
     "CandidateSessionAnswerView",
     "CandidateSessionProctorEventView",

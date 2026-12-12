@@ -385,6 +385,9 @@ class PaymentService:
         ):
             return True
 
+        if hasattr(user, "enrolled_cohorts") and user.enrolled_cohorts.filter(is_active=True).exclude(status="ended").exists():
+            return True
+
         return Transaction.objects.filter(
             payer=user,
             fee_type="STUDENT_TUITION",

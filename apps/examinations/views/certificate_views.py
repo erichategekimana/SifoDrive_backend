@@ -97,11 +97,11 @@ class PublicCertificateVerifyView(SuccessResponseMixin, APIView):
     permission_classes = [AllowAny]
 
     def get(self, request, hash_or_code, *args, **kwargs):
-        cert = Certificate.objects.filter(
+        cert = Certificate.objects.select_related("exam_session").filter(
             Q(verification_hash=hash_or_code) | Q(certificate_number__iexact=hash_or_code)
         ).first()
 
-        if not cert or not cert.is_valid:
+        if not cert or not cert.is_valid or not (cert.exam_session and cert.exam_session.is_published):
             return self.error_response(
                 code="INVALID_CERTIFICATE",
                 message="Certificate not found or has been revoked.",

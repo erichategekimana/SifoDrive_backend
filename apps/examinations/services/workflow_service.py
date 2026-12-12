@@ -150,6 +150,9 @@ class ExamWorkflowService:
         session.approved_by = actor
         session.approved_at = timezone.now()
         session.save(update_fields=["status", "approval_notes", "approved_by", "approved_at", "updated_at"])
+        if hasattr(session, "certificate") and session.certificate and session.certificate.is_valid:
+            session.certificate.is_valid = False
+            session.certificate.save(update_fields=["is_valid", "updated_at"])
         if session.student_id:
             from apps.audit.services.audit_service import AuditService
             AuditService.log_exam_rejected(session, actor, session.approval_notes)

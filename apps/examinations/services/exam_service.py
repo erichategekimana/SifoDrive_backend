@@ -199,10 +199,14 @@ class ExamService:
             exam.cohort_id = getattr(cohort_id, "id", cohort_id) or None
         if "status" in data and data["status"]:
             exam.status = data["status"]
+            if exam.status in ("DRAFT", "CLOSED") and "is_published" not in data:
+                exam.is_published = False
         if "is_published" in data:
             exam.is_published = bool(data["is_published"])
-            if exam.is_published and exam.status == "DRAFT":
+            if exam.is_published:
                 exam.status = "PUBLISHED"
+            elif exam.status == "PUBLISHED":
+                exam.status = "DRAFT"
         exam.save()
         return cls.get_exam(str(exam.id))
 
@@ -220,9 +224,13 @@ class ExamService:
     @classmethod
     def toggle_publish(cls, exam_id: str) -> Optional[Dict[str, Any]]:
         try:
-            exam = Exam.objects.get(id=exam_id)
+            exam = Exam.objects.select_related("cohort").get(id=exam_id)
         except Exam.DoesNotExist:
             return None
+
+        if not exam.is_published and exam.cohort_id:
+            if not exam.cohort.is_active or exam.cohort.status == "ended":
+                raise ValueError("Cannot publish an examination for an ended or inactive cohort.")
 
         exam.is_published = not exam.is_published
         exam.status = "PUBLISHED" if exam.is_published else "DRAFT"

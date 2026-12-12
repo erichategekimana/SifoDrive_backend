@@ -1,4 +1,6 @@
+import os
 from django.db import models
+from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 from apps.core.models import BaseModel
 from apps.examinations.models.choices import ExamSessionStatus
@@ -167,6 +169,42 @@ class SessionQuestion(BaseModel):
         unique_together = [['session', 'sequence_number']]
 
 
+def proctoring_upload_path(instance, filename: str) -> str:
+    """
+    Deterministic, session-scoped path preserving severity, sequence, and elapsed time:
+    proctoring/<track>/<session_id>/<media_kind>/<SEVERITY>_<count>_<EVENT_TYPE>_t+<MMmSSs>_<YYYYMMDDTHHMMSSZ>.<ext>
+    """
+    session = getattr(instance, 'session', None)
+    track = (getattr(session, 'track', None) or 'student').lower()
+    session_id = str(getattr(instance, 'session_id', None) or getattr(session, 'id', 'unknown'))
+    event_type = (getattr(instance, 'event_type', None) or 'EVENT').upper()
+    severity_raw = (getattr(instance, 'severity', None) or 'INFO').upper()
+    sev_tag = 'ATTN' if severity_raw == 'ATTENTION' else severity_raw
+    count = int(getattr(instance, 'sequence_number', 0) or 0)
+
+    ext = os.path.splitext(filename or '')[1].lower().lstrip('.')
+    if not ext:
+        ext = 'webm' if event_type in ('IDLE_VIDEO', 'INITIAL_AUDIO', 'TAB_SWITCH_AUDIO') else 'jpg'
+
+    if event_type == 'IDLE_VIDEO' or ext in ('mp4', 'mov'):
+        media_kind = 'videos'
+    elif event_type in ('INITIAL_AUDIO', 'TAB_SWITCH_AUDIO') or ext in ('ogg', 'mp3', 'wav'):
+        media_kind = 'audio'
+    else:
+        media_kind = 'snapshots'
+
+    now = timezone.now()
+    started_at = getattr(session, 'started_at', None) if session else None
+    elapsed_secs = max(0, int((now - started_at).total_seconds())) if started_at else 0
+    mins, secs = divmod(elapsed_secs, 60)
+    utc_stamp = now.strftime('%Y%m%dT%H%M%SZ')
+
+    return (
+        f"proctoring/{track}/{session_id}/{media_kind}/"
+        f"{sev_tag}_{count:03d}_{event_type}_t+{mins:02d}m{secs:02d}s_{utc_stamp}.{ext}"
+    )
+
+
 class ProctoringEvent(BaseModel):
     """Records a proctoring event (snapshot, violation, blur, etc.) during an exam."""
     EVENT_TYPES = [
@@ -191,10 +229,24 @@ class ProctoringEvent(BaseModel):
         ('IP_CHANGE', 'IP Address Changed'),
         ('DEVICE_CHANGE', 'Device Changed'),
         ('MOBILE_BLOCKED', 'Mobile Device Blocked'),
+        ('IDLE_ACTIVITY', 'Idle Activity'),
+        ('IDLE_VIDEO', 'Idle Webcam Video'),
+        ('IDLE_SNAPSHOT', 'Idle Screen Capture'),
+        ('INITIAL_AUDIO', 'Opening Audio'),
+        ('TAB_SWITCH_AUDIO', 'Tab Switch Audio'),
     ]
 
+    SEVERITY_CHOICES = [
+        ('INFO', 'Info'),
+        ('ATTENTION', 'Attention'),
+        ('FLAG', 'Flag'),
+    ]
+
+    ATTENTION_TYPES = ('IDLE_ACTIVITY', 'IDLE_VIDEO', 'IDLE_SNAPSHOT')
+    FLAG_MEDIA_TYPES = ('TAB_SWITCH_AUDIO',)
+
     #: Server-side violation weights (points deducted from the 100-point integrity score).
-    #: Anything not listed here is informational and never counts as a violation.
+    #: Anything not listed here is informational or attention and never deducts points.
     VIOLATION_WEIGHTS = {
         'TAB_SWITCH': 5,
         'WINDOW_BLUR': 3,
@@ -211,11 +263,23 @@ class ProctoringEvent(BaseModel):
         'DEVICE_CHANGE': 8,
         'MOBILE_BLOCKED': 10,
     }
-    #: Event types that may legitimately carry an image.
-    EVIDENCE_TYPES = ('SNAPSHOT', 'SCREEN_CAPTURE', 'ANOMALY_SNAPSHOT', 'IDENTITY_CHECK')
+    #: Event types that may legitimately carry an image or media clip.
+    EVIDENCE_TYPES = (
+        'SNAPSHOT',
+        'SCREEN_CAPTURE',
+        'ANOMALY_SNAPSHOT',
+        'IDENTITY_CHECK',
+        'IDLE_SNAPSHOT',
+        'IDLE_VIDEO',
+        'INITIAL_AUDIO',
+        'TAB_SWITCH_AUDIO',
+    )
     session = models.ForeignKey(ExamSession, on_delete=models.CASCADE, related_name='proctoring_events')
     event_type = models.CharField(_('Event Type'), max_length=30, choices=EVENT_TYPES, db_index=True)
-    snapshot_image = models.ImageField(_('Snapshot'), upload_to='proctoring/snapshots/%Y/%m/', null=True, blank=True)
+    severity = models.CharField(_('Severity'), max_length=16, choices=SEVERITY_CHOICES, default='INFO', db_index=True)
+    sequence_number = models.PositiveIntegerField(_('Sequence Number'), default=0)
+    snapshot_image = models.ImageField(_('Snapshot'), upload_to=proctoring_upload_path, null=True, blank=True)
+    media_file = models.FileField(_('Media Clip'), upload_to=proctoring_upload_path, null=True, blank=True)
     metadata = models.JSONField(_('Metadata'), default=dict, blank=True)
     is_violation = models.BooleanField(_('Is Violation'), default=False, db_index=True)
 

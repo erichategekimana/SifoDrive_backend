@@ -146,7 +146,14 @@ class AdminExamTogglePublishView(SuccessResponseMixin, APIView):
         return super().get_permissions()
 
     def post(self, request, pk):
-        exam = ExamService.toggle_publish(str(pk))
+        try:
+            exam = ExamService.toggle_publish(str(pk))
+        except ValueError as err:
+            return self.error_response(
+                code="EXAM_PUBLISH_ERROR",
+                message=str(err),
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
         if not exam:
             return self.error_response(
                 code="EXAM_NOT_FOUND",

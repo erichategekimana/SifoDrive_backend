@@ -45,23 +45,13 @@ logger = logging.getLogger(__name__)
 
 def _build_token_response(user, request=None) -> dict:
     """Create a JWT pair + user summary dict for all auth success responses."""
+    from apps.accounts.serializers.profile_serializers import UserProfileSerializer
     refresh = RefreshToken.for_user(user)
-    photo_url = None
-    if user.profile_photo:
-        photo_url = request.build_absolute_uri(user.profile_photo.url) if request else user.profile_photo.url
+    profile_data = UserProfileSerializer(user, context={"request": request}).data
     return {
         "access": str(refresh.access_token),
         "refresh": str(refresh),
-        "user": {
-            "id": str(user.id),
-            "role": user.role,
-            "full_name": user.full_name,
-            "status": user.status,
-            "student_id": user.student_id,
-            "profile_photo": photo_url,
-            "terms_accepted": user.terms_of_service_accepted,
-            "privacy_accepted": user.privacy_policy_accepted,
-        },
+        "user": profile_data,
     }
 
 

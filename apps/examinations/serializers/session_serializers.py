@@ -46,7 +46,10 @@ class ProctoringEventSerializer(serializers.ModelSerializer):
         fields = [
             "id",
             "event_type",
+            "severity",
+            "sequence_number",
             "snapshot_image",
+            "media_file",
             "metadata",
             "is_violation",
             "created_at",
@@ -315,7 +318,8 @@ class ProctorEventInputSerializer(serializers.Serializer):
     # NOTE: ``is_violation`` is intentionally not accepted. The server derives it from the event type.
     event_type = serializers.CharField(max_length=64)
     snapshot_image = serializers.CharField(required=False, allow_blank=True, default="", max_length=1_000_000)
-    metadata = serializers.DictField(required=False, default=dict)
+    media_file = serializers.FileField(required=False, allow_null=True)
+    metadata = serializers.JSONField(required=False, default=dict)
 
 
 class StartStudentExamSerializer(serializers.Serializer):

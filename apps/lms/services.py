@@ -291,7 +291,7 @@ class ProgressService:
     """
 
     @classmethod
-    def get_foundational_completion(cls, user) -> float:
+    def get_foundational_completion(cls, user, course=None) -> float:
         """
         Return the fraction (0.0–1.0) of foundational lesson completion.
 
@@ -306,16 +306,27 @@ class ProgressService:
         if not user or user.role != UserRole.STUDENT:
             return 0.0
 
+        base_filter = {
+            "is_deleted": False,
+            "module__is_deleted": False,
+            "module__is_published": True,
+            "module__course__is_published": True,
+        }
+        if course is not None:
+            base_filter["module__course"] = course
+        else:
+            visible_courses = ContentGateService.get_visible_courses(user)
+            base_filter["module__course__in"] = visible_courses
+
         foundational_lessons = Lesson.objects.filter(
-            is_deleted=False,
+            **base_filter,
             module__is_foundational=True,
-            module__is_deleted=False,
-            module__is_published=True,
-            module__course__is_published=True,
         )
+        if not foundational_lessons.exists():
+            foundational_lessons = Lesson.objects.filter(**base_filter)
         total = foundational_lessons.count()
         if total == 0:
-            return 0.0
+            return 1.0
 
         completed = StudentProgress.objects.filter(
             student=user,
@@ -341,8 +352,10 @@ class ProgressService:
             "module__is_published": True,
             "module__course__is_published": True,
         }
-        if course:
+        if course is not None:
             lesson_filter["module__course"] = course
+        elif user and getattr(user, "is_authenticated", False):
+            lesson_filter["module__course__in"] = ContentGateService.get_visible_courses(user)
 
         lessons = Lesson.objects.filter(**lesson_filter)
         total = lessons.count()
@@ -361,17 +374,8 @@ class ProgressService:
     def get_progress_summary(cls, user, course=None) -> dict:
         """
         Return a rich progress summary dict for the dashboard widget.
-
-        {
-            "total_lessons": 120,
-            "completed_lessons": 45,
-            "overall_pct": 37.5,
-            "foundational_pct": 60.0,
-            "is_exam_eligible": false,
-            "time_spent_hours": 3.2,
-        }
         """
-        from .models import Lesson, StudentProgress
+        from .models import Lesson, QuizSubmission, StudentProgress
 
         lesson_filter = {
             "is_deleted": False,
@@ -379,8 +383,10 @@ class ProgressService:
             "module__is_published": True,
             "module__course__is_published": True,
         }
-        if course:
+        if course is not None:
             lesson_filter["module__course"] = course
+        elif user and getattr(user, "is_authenticated", False):
+            lesson_filter["module__course__in"] = ContentGateService.get_visible_courses(user)
 
         lessons = Lesson.objects.filter(**lesson_filter)
         total = lessons.count()
@@ -395,15 +401,31 @@ class ProgressService:
         overall_pct = round((completed / total * 100), 1) if total else 0.0
 
         total_seconds = sum(p.time_spent_seconds for p in progress_qs)
-        foundational_pct = round(cls.get_foundational_completion(user) * 100, 1)
+        foundational_pct = round(cls.get_foundational_completion(user, course=course) * 100, 1)
+
+        quiz_qs = QuizSubmission.objects.filter(student=user)
+        if course is not None:
+            quiz_qs = quiz_qs.filter(quiz__course=course)
+        quizzes_taken = quiz_qs.count()
+        graded_quizzes = list(quiz_qs.filter(is_graded=True, score__isnull=False, total_score__gt=0))
+        if graded_quizzes:
+            avg_quiz = round(
+                sum(float(q.score) / float(q.total_score) * 100.0 for q in graded_quizzes) / len(graded_quizzes),
+                1,
+            )
+        else:
+            avg_quiz = 0.0
 
         return {
             "total_lessons":      total,
             "completed_lessons":  completed,
             "overall_pct":        overall_pct,
+            "progress_percentage": overall_pct,
             "foundational_pct":   foundational_pct,
             "is_exam_eligible":   foundational_pct >= 100.0,
             "time_spent_hours":   round(total_seconds / 3600, 1),
+            "quizzes_taken":      quizzes_taken,
+            "average_quiz_score": avg_quiz,
         }
 
     @classmethod

@@ -87,9 +87,9 @@ class QuizQuestionDetailView(SuccessResponseMixin, generics.RetrieveAPIView):
 
     def get_object(self):
         if self.request.user.role not in (
-            UserRole.STUDENT, UserRole.TUTOR, UserRole.TRAINING_ADMIN, UserRole.SYSTEM_ADMIN
+            UserRole.TUTOR, UserRole.TRAINING_ADMIN, UserRole.SYSTEM_ADMIN
         ):
-            raise PermissionDenied("Quiz questions are only accessible to students and staff.")
+            raise PermissionDenied("Full question details are only accessible to staff.")
         return super().get_object()
 
 
@@ -466,6 +466,8 @@ class QuizSubmitView(SuccessResponseMixin, APIView):
 
         user = request.user
         if not _is_admin(user) and user.role in (UserRole.STUDENT, UserRole.GUEST):
+            if not quiz.is_published:
+                raise PermissionDenied("This quiz is not published.")
             from django.db.models import Q
             from django.utils import timezone
             now = timezone.now()
@@ -562,7 +564,11 @@ class QuizSubmitView(SuccessResponseMixin, APIView):
 
         if items:
             for item in items:
-                student_choice = student_answers.get(str(item.id)) or student_answers.get(item.id)
+                student_choice = (
+                    student_answers.get(str(item.id))
+                    or student_answers.get(item.id)
+                    or student_answers.get(str(item.sort_order))
+                )
                 if student_choice and str(student_choice).upper() == item.correct_option.upper():
                     earned_points += item.points
 

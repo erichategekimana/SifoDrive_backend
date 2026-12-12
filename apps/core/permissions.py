@@ -146,9 +146,8 @@ class IsStaff(HasRole):
 
 
 class IsAdminLevel(HasRole):
-    """Enterprise Admins, Training Admins, Board Reviewers, and System Admins."""
+    """Training Admins, Board Reviewers, and System Admins."""
     allowed_roles = (
-        UserRole.ENTERPRISE_ADMIN,
         UserRole.TRAINING_ADMIN,
         UserRole.BOARD_REVIEWER,
         UserRole.SYSTEM_ADMIN,

@@ -48,7 +48,7 @@ class UserProfileSerializer(serializers.ModelSerializer):
     def _get_enrolled_cohort(self, obj):
         if not hasattr(obj, "_cached_enrolled_cohort"):
             obj._cached_enrolled_cohort = (
-                obj.enrolled_cohorts.filter(is_active=True).order_by("-start_date").first()
+                obj.enrolled_cohorts.filter(is_active=True).exclude(status="ended").order_by("-start_date").first()
                 or obj.enrolled_cohorts.order_by("-start_date").first()
             )
         return obj._cached_enrolled_cohort
@@ -56,7 +56,11 @@ class UserProfileSerializer(serializers.ModelSerializer):
     def get_enrollment_status(self, obj) -> str:
         if obj.role != UserRole.STUDENT:
             return "NOT_APPLICABLE"
-        if self._get_enrolled_cohort(obj) is not None:
+        cohort = self._get_enrolled_cohort(obj)
+        if cohort is not None:
+            today = timezone.now().date()
+            if cohort.status == "ended" or not cohort.is_active or (cohort.end_date and today > cohort.end_date):
+                return "ENDED"
             return "ENROLLED"
         profile = self._get_student_profile(obj)
         if profile and (profile.tuition_exempt or profile.tuition_payment_status in ("PAID", "CONDITIONAL")):
@@ -119,10 +123,10 @@ class UserProfileSerializer(serializers.ModelSerializer):
         if not cohort:
             return None
         today = timezone.now().date()
+        if cohort.status == "ended" or not cohort.is_active or (cohort.end_date and today > cohort.end_date):
+            return "ENDED"
         if cohort.start_date and today < cohort.start_date:
             return "UPCOMING"
-        if cohort.end_date and today > cohort.end_date:
-            return "ENDED"
         return "ACTIVE"
 
     def get_reserved_cohort_name(self, obj):
