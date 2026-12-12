@@ -60,6 +60,10 @@ from apps.accounts.views.agent_views import (
     AgentMonthlyPayoutView,
     AgentOnboardClientView,
     AgentFacilitateServiceView,
+    AgentDashboardStatsView,
+    AgentClientsListView,
+    AgentPayoutRequestView,
+    StaffDirectMessageView,
 )
 
 # Tutor / Instructor

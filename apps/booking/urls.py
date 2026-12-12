@@ -10,6 +10,8 @@ from django.urls import path
 from apps.booking.views import (
     AdminBookingAssignAgentView,
     AdminBookingCompleteView,
+    AgentBookingOrderListView,
+    AgentBookingOrderCompleteView,
     AdminBookingOrderDetailView,
     AdminBookingOrderListView,
     AdminBookingStatusUpdateView,
@@ -46,6 +48,10 @@ urlpatterns = [
     path("admin/orders/<uuid:pk>/assign/", AdminBookingAssignAgentView.as_view(), name="admin_assign_agent"),
     path("admin/orders/<uuid:pk>/status/", AdminBookingStatusUpdateView.as_view(), name="admin_status_update"),
     path("admin/orders/<uuid:pk>/complete/", AdminBookingCompleteView.as_view(), name="admin_complete"),
+
+    # ── Agent Assigned Booking Queue ────────────────────────────────────────
+    path("agent/orders/", AgentBookingOrderListView.as_view(), name="agent_orders"),
+    path("agent/orders/<uuid:pk>/complete/", AgentBookingOrderCompleteView.as_view(), name="agent_complete"),
 
     # ── Admin Partner Teachers & Pricing CRUD ───────────────────────────────
     path("admin/teachers/", AdminPartnerTeacherListCreateView.as_view(), name="admin_teachers"),

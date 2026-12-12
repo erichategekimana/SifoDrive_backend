@@ -135,6 +135,25 @@ class AgentService:
         return user
 
     @classmethod
+    def validate_active_agent(cls, agent: User, service_type: Optional[str] = None) -> AgentProfile:
+        """Verify agent is active, approved, and permitted to facilitate `service_type`."""
+        if not agent or agent.role != UserRole.AGENT:
+            raise ValueError("Only verified Sifo Drive agents can perform this action.")
+        if not agent.is_active or agent.status != AccountStatus.ACTIVE:
+            raise ValueError("Your agent account is suspended or inactive.")
+        profile = getattr(agent, "agent_profile", None)
+        if not profile:
+            raise ValueError("Agent profile is not configured. Please contact System Admin.")
+        if not profile.is_approved:
+            raise ValueError("Your agent account is awaiting administrator approval.")
+        if service_type:
+            if not profile.can_provide_service(service_type):
+                raise ValueError(f"Your agent account is not permitted to provide {service_type}.")
+            if not ServiceCommissionConfig.objects.filter(service_type=service_type, is_active=True).exists():
+                raise ValueError(f"Service {service_type} is currently disabled.")
+        return profile
+
+    @classmethod
     @transaction.atomic
     def onboard_client_by_agent(
         cls,
@@ -147,26 +166,46 @@ class AgentService:
         national_id: Optional[str] = None,
     ) -> User:
         """Register a new student or guest client account facilitated by an agent."""
-        if agent.role != UserRole.AGENT and agent.role != UserRole.SYSTEM_ADMIN:
+        if agent.role == UserRole.AGENT:
+            cls.validate_active_agent(agent)
+        elif agent.role != UserRole.SYSTEM_ADMIN:
             raise ValueError("Only verified Sifo Drive agents or administrators can onboard clients.")
 
-        client, created = User.objects.get_or_create(
-            phone_number=phone_number.strip(),
-            defaults={
-                "first_name": first_name.strip(),
-                "last_name": last_name.strip(),
-                "email": email.strip().lower() if email else None,
-                "role": role,
-                "status": AccountStatus.ACTIVE,
-                "is_active": True,
-                "created_by_agent": agent if agent.role == UserRole.AGENT else None,
-                "terms_of_service_accepted": True,
-                "terms_of_service_accepted_at": timezone.now(),
-            },
+        clean_phone = phone_number.strip()
+        existing = User.objects.filter(phone_number=clean_phone).first()
+        if existing:
+            if agent.role == UserRole.AGENT and existing.created_by_agent_id != agent.id:
+                raise ValueError("A user with this phone number is already registered.")
+            return existing
+
+        client = User.objects.create(
+            phone_number=clean_phone,
+            first_name=first_name.strip(),
+            last_name=last_name.strip(),
+            email=email.strip().lower() if email else None,
+            role=role,
+            status=AccountStatus.ACTIVE,
+            is_active=True,
+            created_by_agent=agent if agent.role == UserRole.AGENT else None,
+            terms_of_service_accepted=True,
+            terms_of_service_accepted_at=timezone.now(),
         )
-        if not created and not client.created_by_agent and agent.role == UserRole.AGENT:
-            client.created_by_agent = agent
-            client.save(update_fields=["created_by_agent"])
+        if role == UserRole.STUDENT:
+            from apps.accounts.models import StudentProfile
+            StudentProfile.objects.get_or_create(user=client)
+
+        try:
+            from apps.audit.services import AuditService
+            from apps.audit.models.choices import AuditAction
+            AuditService.log(
+                actor=agent,
+                action=AuditAction.USER_CREATED,
+                target_type="User",
+                target_id=str(client.id),
+                details={"role": role, "via": "agent_onboard"},
+            )
+        except Exception:
+            pass
 
         logger.info("Client %s onboarded by Agent %s", client.phone_number, agent.phone_number)
         return client
@@ -196,35 +235,31 @@ class AgentService:
         Record an accrued commission for an agent who completed/facilitated a service for a client.
         Calculates commission from ServiceCommissionConfig and updates agent accrued balance.
         """
-        if agent.role != UserRole.AGENT:
-            raise ValueError(f"User {agent.phone_number} is not an AGENT.")
+        profile = cls.validate_active_agent(agent, service_type=service_type)
+        clean_ref = service_reference.strip()
+        if clean_ref and AgentCommission.objects.filter(
+            agent=agent, service_type=service_type, service_reference=clean_ref
+        ).exists():
+            raise ValueError(f"Commission for reference '{clean_ref}' has already been recorded.")
 
-        cls.ensure_default_commission_configs()
         config = ServiceCommissionConfig.objects.filter(service_type=service_type, is_active=True).first()
+        if not config:
+            raise ValueError(f"Service {service_type} is not configured or is currently disabled.")
 
-        client_paid = amount_paid_by_client
-        if client_paid is None:
-            client_paid = config.default_client_price_rwf if config else 2500
-
-        commission_amount = custom_commission
-        if commission_amount is None:
-            commission_amount = config.commission_fee_rwf if config else 500
+        client_paid = amount_paid_by_client if amount_paid_by_client is not None else config.default_client_price_rwf
+        commission_amount = custom_commission if custom_commission is not None else config.commission_fee_rwf
 
         commission = AgentCommission.objects.create(
             agent=agent,
             client=client,
             service_type=service_type,
-            service_reference=service_reference.strip(),
+            service_reference=clean_ref,
             amount_paid_by_client_rwf=client_paid,
             commission_amount_rwf=commission_amount,
             status=CommissionStatus.ACCRUED,
             notes=notes.strip(),
         )
 
-        profile, _ = AgentProfile.objects.get_or_create(
-            user=agent,
-            defaults={"agent_code": cls.generate_agent_code()}
-        )
         profile.total_accrued_rwf += commission_amount
         profile.save(update_fields=["total_accrued_rwf", "updated_at"])
 
@@ -279,16 +314,33 @@ class AgentService:
                 item.paid_out_at = timezone.now()
                 item.paid_out_by = admin_user
                 item.payout_batch_id = batch_id
-                item.save(update_fields=["status", "paid_out_at", "paid_out_by", "payout_batch_id", "updated_at"])
+                if notes.strip():
+                    item.notes = f"{item.notes} | {notes.strip()}".strip(" |")
+                item.save(update_fields=["status", "paid_out_at", "paid_out_by", "payout_batch_id", "notes", "updated_at"])
                 settled_so_far += item.commission_amount_rwf
                 items_settled_count += 1
             else:
                 break
 
-        actual_settled = settled_so_far if settled_so_far > 0 else to_settle
+        if settled_so_far == 0:
+            first_item = accrued_items.first()
+            min_amt = first_item.commission_amount_rwf if first_item else pending_balance
+            raise ValueError(f"Payout amount must be at least {min_amt} RWF to settle the oldest accrued item.")
+
+        actual_settled = settled_so_far
         profile.total_paid_out_rwf += actual_settled
         profile.last_payout_date = timezone.now().date()
         profile.save(update_fields=["total_paid_out_rwf", "last_payout_date", "updated_at"])
+
+        try:
+            from apps.notifications.services import NotificationService
+            NotificationService.send_in_app(
+                recipient=agent,
+                title="Commission Payout Settled",
+                message=f"{actual_settled} RWF payout (Batch {batch_id}) has been settled.",
+            )
+        except Exception:
+            pass
 
         logger.info(
             "Settled monthly payout of %d RWF for Agent %s (Batch %s, Records: %d)",
@@ -301,12 +353,26 @@ class AgentService:
 
     @classmethod
     def get_agent_metrics(cls, agent: User) -> Dict[str, Any]:
-        """Compute detailed performance, commissions, and 30-day payout timeline for an agent."""
-        profile, _ = AgentProfile.objects.get_or_create(
-            user=agent,
-            defaults={"agent_code": cls.generate_agent_code()}
-        )
+        """Compute detailed performance, commissions, and 30-day payout timeline for an agent (read-only)."""
+        profile = getattr(agent, "agent_profile", None)
         today = timezone.now().date()
+        if not profile:
+            return {
+                "agent_code": "",
+                "business_name": "",
+                "district": "",
+                "sector": "",
+                "is_approved": False,
+                "allowed_services": list(AgentProfile.DEFAULT_ALLOWED_SERVICES),
+                "total_accrued_rwf": 0,
+                "total_paid_out_rwf": 0,
+                "pending_balance_rwf": 0,
+                "last_payout_date": None,
+                "next_payout_due_date": str(today + timedelta(days=30)),
+                "days_until_payout": 30,
+                "total_clients_onboarded": agent.clients_onboarded.count(),
+                "total_services_facilitated": 0,
+            }
         last_payout = profile.last_payout_date or profile.created_at.date()
         days_since_last_payout = (today - last_payout).days
         next_payout_due_date = last_payout + timedelta(days=30)
@@ -328,6 +394,8 @@ class AgentService:
             "business_name": profile.business_name,
             "district": profile.district,
             "sector": profile.sector,
+            "is_approved": profile.is_approved,
+            "allowed_services": profile.get_allowed_services(),
             "total_accrued_rwf": profile.total_accrued_rwf,
             "total_paid_out_rwf": profile.total_paid_out_rwf,
             "pending_balance_rwf": profile.pending_balance_rwf,
@@ -335,9 +403,12 @@ class AgentService:
             "next_payout_due_date": next_payout_due_date,
             "days_since_last_payout": days_since_last_payout,
             "days_until_next_payout": days_until_next_payout,
+            "days_until_payout": days_until_next_payout,
             "is_payout_due": days_since_last_payout >= 30 and profile.pending_balance_rwf > 0,
             "clients_onboarded_count": clients_count,
+            "total_clients_onboarded": clients_count,
             "total_services_count": total_services_count,
+            "total_services_facilitated": total_services_count,
             "services_breakdown": list(services_breakdown),
         }
 

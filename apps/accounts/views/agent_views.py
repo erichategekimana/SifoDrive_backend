@@ -13,7 +13,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.core.mixins import SuccessResponseMixin
-from apps.core.permissions import IsStaffOrAdmin, IsSystemAdmin
+from apps.core.permissions import IsAgent, IsSystemAdmin
 from apps.accounts.constants import (
     AccountStatus,
     CommissionServiceType,
@@ -152,7 +152,6 @@ class ServiceCommissionConfigView(SuccessResponseMixin, APIView):
     permission_classes = [IsSystemAdmin]
 
     def get(self, request, *args, **kwargs):
-        AgentService.ensure_default_commission_configs()
         configs = ServiceCommissionConfig.objects.all().order_by("service_name")
         serializer = ServiceCommissionConfigSerializer(configs, many=True)
         return self.success_response(data=serializer.data)
@@ -161,6 +160,7 @@ class ServiceCommissionConfigView(SuccessResponseMixin, APIView):
         service_type = request.data.get("service_type")
         commission_fee = request.data.get("commission_fee_rwf")
         client_price = request.data.get("default_client_price_rwf")
+        is_active = request.data.get("is_active")
         notes = request.data.get("notes")
 
         if not service_type:
@@ -171,12 +171,23 @@ class ServiceCommissionConfigView(SuccessResponseMixin, APIView):
         if not config:
             return Response({"detail": f"Service type {service_type} not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        if commission_fee is not None:
-            config.commission_fee_rwf = int(commission_fee)
-        if client_price is not None:
-            config.default_client_price_rwf = int(client_price)
+        try:
+            if commission_fee is not None:
+                val = int(commission_fee)
+                if val < 0:
+                    return Response({"detail": "commission_fee_rwf must be >= 0."}, status=status.HTTP_400_BAD_REQUEST)
+                config.commission_fee_rwf = val
+            if client_price is not None:
+                val = int(client_price)
+                if val < 0:
+                    return Response({"detail": "default_client_price_rwf must be >= 0."}, status=status.HTTP_400_BAD_REQUEST)
+                config.default_client_price_rwf = val
+        except (TypeError, ValueError):
+            return Response({"detail": "Invalid numeric value for commission or client price."}, status=status.HTTP_400_BAD_REQUEST)
+        if is_active is not None:
+            config.is_active = bool(is_active)
         if notes is not None:
-            config.notes = notes.strip()
+            config.notes = str(notes).strip()
         config.save()
 
         logger.info("Admin updated commission for %s to %d RWF", service_type, config.commission_fee_rwf)
@@ -189,12 +200,18 @@ class ServiceCommissionConfigView(SuccessResponseMixin, APIView):
 class AgentCommissionsListView(SuccessResponseMixin, generics.ListAPIView):
     """
     GET /api/v1/auth/agent-commissions/
-      List commission ledger items with filtering by agent_id, service_type, status.
+      List commission ledger items. Restricted strictly to System Admin or the owning Agent.
     """
-    permission_classes = [IsStaffOrAdmin]
+    permission_classes = [IsAuthenticated]
     serializer_class = AgentCommissionSerializer
 
     def get_queryset(self):
+        user = self.request.user
+        is_sys_admin = user.role == UserRole.SYSTEM_ADMIN or user.is_superuser
+        if user.role != UserRole.AGENT and not is_sys_admin:
+            from rest_framework.exceptions import PermissionDenied
+            raise PermissionDenied("Only agents or System Admins may access commission ledgers.")
+
         queryset = (
             AgentCommission.objects.all()
             .select_related("agent", "agent__agent_profile", "client")
@@ -202,8 +219,8 @@ class AgentCommissionsListView(SuccessResponseMixin, generics.ListAPIView):
         )
 
         # Field agent can only view their own commissions
-        if self.request.user.role == UserRole.AGENT:
-            queryset = queryset.filter(agent=self.request.user)
+        if user.role == UserRole.AGENT:
+            queryset = queryset.filter(agent=user)
         else:
             agent_id = self.request.query_params.get("agent_id")
             if agent_id:
@@ -278,14 +295,17 @@ class AgentOnboardClientView(SuccessResponseMixin, APIView):
         serializer = AgentOnboardClientSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        client = AgentService.onboard_client_by_agent(
-            agent=request.user,
-            phone_number=serializer.validated_data["phone_number"],
-            first_name=serializer.validated_data["first_name"],
-            last_name=serializer.validated_data["last_name"],
-            role=serializer.validated_data.get("role", UserRole.GUEST),
-            email=serializer.validated_data.get("email"),
-        )
+        try:
+            client = AgentService.onboard_client_by_agent(
+                agent=request.user,
+                phone_number=serializer.validated_data["phone_number"],
+                first_name=serializer.validated_data["first_name"],
+                last_name=serializer.validated_data["last_name"],
+                role=serializer.validated_data.get("role", UserRole.GUEST),
+                email=serializer.validated_data.get("email"),
+            )
+        except ValueError as err:
+            return Response({"detail": str(err)}, status=status.HTTP_400_BAD_REQUEST)
         return self.success_response(
             data={
                 "id": str(client.id),
@@ -322,17 +342,137 @@ class AgentFacilitateServiceView(SuccessResponseMixin, APIView):
         client_paid = serializer.validated_data.get("amount_paid_by_client_rwf")
         notes = serializer.validated_data.get("notes", "")
 
-        commission = AgentService.record_service_commission(
-            agent=request.user,
-            client=client,
-            service_type=service_type,
-            service_reference=service_ref,
-            amount_paid_by_client=client_paid,
-            notes=notes,
-        )
+        try:
+            commission = AgentService.record_service_commission(
+                agent=request.user,
+                client=client,
+                service_type=service_type,
+                service_reference=service_ref,
+                amount_paid_by_client=client_paid,
+                notes=notes,
+            )
+        except ValueError as err:
+            return Response({"detail": str(err)}, status=status.HTTP_400_BAD_REQUEST)
 
         return self.success_response(
             data=AgentCommissionSerializer(commission).data,
             message=f"Service recorded. Earned {commission.commission_amount_rwf} RWF commission.",
             status_code=status.HTTP_201_CREATED,
+        )
+
+
+class AgentDashboardStatsView(SuccessResponseMixin, APIView):
+    """GET /api/v1/auth/agent/dashboard/ — Real metrics, profile & allowed services for the logged-in agent."""
+    permission_classes = [IsAuthenticated, IsAgent]
+
+    def get(self, request, *args, **kwargs):
+        metrics = AgentService.get_agent_metrics(request.user)
+        configs = ServiceCommissionConfig.objects.all().order_by("service_name")
+        allowed = set(metrics.get("allowed_services") or [])
+        services = [
+            {
+                **ServiceCommissionConfigSerializer(cfg).data,
+                "permitted_for_agent": cfg.service_type in allowed and cfg.is_active,
+            }
+            for cfg in configs
+        ]
+        return self.success_response(data={**metrics, "services": services})
+
+
+class AgentClientsListView(SuccessResponseMixin, APIView):
+    """GET /api/v1/auth/agent/clients/ — List clients onboarded by the logged-in agent."""
+    permission_classes = [IsAuthenticated, IsAgent]
+
+    def get(self, request, *args, **kwargs):
+        clients = User.objects.filter(created_by_agent=request.user).order_by("-created_at")[:100]
+        data = [
+            {
+                "id": str(c.id),
+                "full_name": c.full_name or f"{c.first_name} {c.last_name}".strip() or c.phone_number,
+                "phone_number": c.phone_number,
+                "email": c.email or "",
+                "role": c.role,
+                "status": c.status,
+                "created_at": c.created_at.isoformat() if c.created_at else None,
+            }
+            for c in clients
+        ]
+        return self.success_response(data=data)
+
+
+class AgentPayoutRequestView(SuccessResponseMixin, APIView):
+    """POST /api/v1/auth/agent/payout-request/ — Notify System Admin that agent requests commission payout."""
+    permission_classes = [IsAuthenticated, IsAgent]
+
+    def post(self, request, *args, **kwargs):
+        try:
+            profile = AgentService.validate_active_agent(request.user)
+        except ValueError as err:
+            return Response({"detail": str(err)}, status=status.HTTP_403_FORBIDDEN)
+
+        pending = profile.pending_balance_rwf
+        if pending <= 0:
+            return Response({"detail": "No pending commission balance available to request."}, status=status.HTTP_400_BAD_REQUEST)
+
+        notes = str(request.data.get("notes") or "").strip()
+        try:
+            from apps.notifications.services import NotificationService
+            admins = User.objects.filter(role=UserRole.SYSTEM_ADMIN, is_active=True)
+            for adm in admins:
+                NotificationService.send_in_app(
+                    recipient=adm,
+                    title="Agent Payout Request",
+                    message=f"Agent {profile.agent_code} ({request.user.full_name}) requested {pending} RWF payout. {notes}".strip(),
+                )
+        except Exception:
+            pass
+        return self.success_response(
+            data={"pending_balance_rwf": pending, "agent_code": profile.agent_code},
+            message=f"Payout request for {pending} RWF sent to System Admin.",
+        )
+
+
+class StaffDirectMessageView(SuccessResponseMixin, APIView):
+    """POST /api/v1/auth/staff/<uuid:staff_id>/message/ — System Admin sends direct message / ticket to Agent or Staff."""
+    permission_classes = [IsSystemAdmin]
+
+    def post(self, request, staff_id, *args, **kwargs):
+        target = User.objects.filter(id=staff_id, is_active=True).first()
+        if not target:
+            return Response({"detail": "Staff or agent user not found."}, status=status.HTTP_404_NOT_FOUND)
+        subject = str(request.data.get("subject") or "").strip() or "Message from System Admin"
+        message = str(request.data.get("message") or "").strip()
+        if not message:
+            return Response({"detail": "Message content is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        ticket_id = None
+        try:
+            from apps.lms.models import HelpTicket, TicketCategory, TicketPriority, TicketRecipientRole
+            tkt = HelpTicket.objects.create(
+                user=request.user,
+                recipient_role=TicketRecipientRole.TRAINING_ADMIN,
+                category=TicketCategory.ADMINISTRATIVE,
+                priority=TicketPriority.MEDIUM,
+                subject=subject,
+                message=message,
+                assigned_to=target,
+                forwarded_by=request.user,
+            )
+            ticket_id = str(tkt.id)
+        except Exception:
+            pass
+
+        try:
+            from apps.notifications.services import NotificationService
+            NotificationService.send_in_app(
+                recipient=target,
+                title=subject,
+                message=message,
+            )
+        except Exception:
+            pass
+
+        return self.success_response(
+            data={"recipient_id": str(target.id), "ticket_id": ticket_id},
+            message=f"Message sent to {target.full_name or target.phone_number}.",
         )

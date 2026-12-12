@@ -59,6 +59,7 @@ from apps.lms.models.progress import (  # noqa: F401
 # Support / help tickets layer
 from apps.lms.models.support import (  # noqa: F401
     HelpTicket,
+    PublicInquiry,
     TicketCategory,
     TicketFeedbackRating,
     TicketFeedbackResolution,
@@ -131,6 +132,7 @@ __all__ = [
     "LessonBookmark",
     # Support
     "HelpTicket",
+    "PublicInquiry",
     "TicketCategory",
     "TicketPriority",
     "TicketRecipientRole",

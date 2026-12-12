@@ -87,6 +87,8 @@ from .views import (
     HelpTicketForwardView,
     HelpTicketListCreateView,
     HelpTicketStatusUpdateView,
+    PublicInquiryCreateView,
+    AdminPublicInquiryListUpdateView,
     SupportAssignableUsersView,
     LessonCreateView,
     LessonDeleteView,
@@ -255,6 +257,8 @@ urlpatterns = [
     path("support/tickets/<uuid:id>/status/",        HelpTicketStatusUpdateView.as_view(),     name="support-ticket-status"),
     path("support/tickets/<uuid:id>/feedback/",      HelpTicketFeedbackView.as_view(),         name="support-ticket-feedback"),
     path("support/assignable-users/",                SupportAssignableUsersView.as_view(),     name="support-assignable-users"),
+    path("support/inquiries/",                       PublicInquiryCreateView.as_view(),        name="support-inquiries-create"),
+    path("support/inquiries/admin/",                 AdminPublicInquiryListUpdateView.as_view(), name="support-inquiries-admin"),
     path("support/announcements/",                   SupportAnnouncementsView.as_view(),       name="support-announcements"),
     path("support/announcements/<uuid:pk>/",         SupportAnnouncementDetailView.as_view(),  name="support-announcement-detail"),
 

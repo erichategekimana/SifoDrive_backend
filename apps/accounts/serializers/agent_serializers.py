@@ -234,6 +234,11 @@ class StaffUserUpdateSerializer(serializers.ModelSerializer):
     business_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
     district = serializers.CharField(max_length=50, required=False, allow_blank=True)
     sector = serializers.CharField(max_length=50, required=False, allow_blank=True)
+    is_approved = serializers.BooleanField(required=False)
+    allowed_services = serializers.ListField(
+        child=serializers.ChoiceField(choices=CommissionServiceType.choices),
+        required=False,
+    )
 
     class Meta:
         model = User
@@ -248,18 +253,24 @@ class StaffUserUpdateSerializer(serializers.ModelSerializer):
             "business_name",
             "district",
             "sector",
+            "is_approved",
+            "allowed_services",
         ]
 
     def update(self, instance, validated_data):
         b_name = validated_data.pop("business_name", None)
         dist = validated_data.pop("district", None)
         sec = validated_data.pop("sector", None)
+        is_approved = validated_data.pop("is_approved", None)
+        allowed_services = validated_data.pop("allowed_services", None)
 
         for attr, val in validated_data.items():
             setattr(instance, attr, val)
         instance.save()
 
-        if instance.role == UserRole.AGENT and (b_name is not None or dist is not None or sec is not None):
+        if instance.role == UserRole.AGENT and any(
+            x is not None for x in (b_name, dist, sec, is_approved, allowed_services)
+        ):
             from apps.accounts.services import AgentService
             profile, _ = AgentProfile.objects.get_or_create(
                 user=instance,
@@ -271,6 +282,10 @@ class StaffUserUpdateSerializer(serializers.ModelSerializer):
                 profile.district = dist
             if sec is not None:
                 profile.sector = sec
+            if is_approved is not None:
+                profile.is_approved = is_approved
+            if allowed_services is not None:
+                profile.allowed_services = allowed_services
             profile.save()
 
         return instance

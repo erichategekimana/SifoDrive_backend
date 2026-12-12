@@ -10,6 +10,7 @@ from apps.lms.models import (
     Announcement,
     AnnouncementTargetType,
     HelpTicket,
+    PublicInquiry,
     TicketRecipientRole,
     TicketStatus,
 )
@@ -22,6 +23,7 @@ from apps.lms.serializers import (
     HelpTicketResolveSerializer,
     HelpTicketSerializer,
     HelpTicketStatusUpdateSerializer,
+    PublicInquirySerializer,
     SupportAssignableUserSerializer,
 )
 
@@ -45,26 +47,18 @@ class HelpTicketListCreateView(SuccessResponseMixin, generics.ListCreateAPIView)
         user = self.request.user
         is_admin = (
             user.is_staff
+            or user.is_superuser
             or getattr(user, "is_training_admin", False)
             or getattr(user, "is_system_admin", False)
             or getattr(user, "role", "") in ["TRAINING_ADMIN", "SYSTEM_ADMIN"]
         )
         if is_admin:
             return HelpTicket.objects.all().select_related("user", "assigned_to", "forwarded_by")
-        elif getattr(user, "is_tutor", False) or getattr(user, "role", "") in ("TUTOR", "BOARD_REVIEWER"):
-            # Tutors and Board Reviewers see tickets they submitted or tickets forwarded/assigned to them by an Admin
-            return HelpTicket.objects.filter(
-                Q(user=user) | Q(assigned_to=user)
-            ).select_related("user", "assigned_to", "forwarded_by")
-        elif getattr(user, "role", "") == "FINANCE_OFFICER":
-            return HelpTicket.objects.filter(
-                Q(user=user)
-                | Q(recipient_role=TicketRecipientRole.FINANCE_TEAM)
-                | Q(category="ACCOUNT_BILLING")
-                | Q(assigned_to=user)
-            ).select_related("user", "assigned_to", "forwarded_by")
-        # Students and guests see their own tickets
-        return HelpTicket.objects.filter(user=user).select_related("user", "assigned_to", "forwarded_by")
+        # Non-admin users (tutors, board reviewers, agents, enterprise, students, guests)
+        # see tickets they submitted OR tickets explicitly forwarded/assigned to them.
+        return HelpTicket.objects.filter(
+            Q(user=user) | Q(assigned_to=user)
+        ).select_related("user", "assigned_to", "forwarded_by")
 
     def perform_create(self, serializer):
         serializer.save(user=self.request.user)
@@ -87,23 +81,23 @@ class HelpTicketDetailView(SuccessResponseMixin, generics.RetrieveUpdateAPIView)
         user = self.request.user
         is_admin = (
             user.is_staff
+            or user.is_superuser
             or getattr(user, "is_training_admin", False)
             or getattr(user, "is_system_admin", False)
             or getattr(user, "role", "") in ["TRAINING_ADMIN", "SYSTEM_ADMIN"]
         )
         if is_admin:
             return HelpTicket.objects.all().select_related("user", "assigned_to", "forwarded_by")
-        elif getattr(user, "is_tutor", False) or getattr(user, "role", "") in ("TUTOR", "BOARD_REVIEWER"):
-            return HelpTicket.objects.filter(
-                Q(user=user) | Q(assigned_to=user)
-            ).select_related("user", "assigned_to", "forwarded_by")
-        return HelpTicket.objects.filter(user=user).select_related("user", "assigned_to", "forwarded_by")
+        return HelpTicket.objects.filter(
+            Q(user=user) | Q(assigned_to=user)
+        ).select_related("user", "assigned_to", "forwarded_by")
 
     def patch(self, request, *args, **kwargs):
         ticket = self.get_object()
         user = request.user
         is_admin = (
             user.is_staff
+            or user.is_superuser
             or getattr(user, "is_training_admin", False)
             or getattr(user, "is_system_admin", False)
             or getattr(user, "role", "") in ["TRAINING_ADMIN", "SYSTEM_ADMIN"]
@@ -157,17 +151,34 @@ class HelpTicketForwardView(SuccessResponseMixin, APIView):
         serializer.is_valid(raise_exception=True)
 
         from apps.accounts.models import User
-        assignee = User.objects.filter(id=serializer.validated_data["assigned_to"]).first()
+        from apps.accounts.constants import UserRole
+        assignee = (
+            User.objects.filter(id=serializer.validated_data["assigned_to"], is_active=True)
+            .filter(
+                Q(is_staff=True)
+                | Q(role__in=[UserRole.TUTOR, UserRole.BOARD_REVIEWER, UserRole.AGENT, UserRole.TRAINING_ADMIN, UserRole.SYSTEM_ADMIN])
+            )
+            .first()
+        )
         if not assignee:
-            return Response({"success": False, "message": "Assignee user not found."}, status=status.HTTP_404_NOT_FOUND)
+            return Response({"success": False, "message": "Selected assignee is invalid or inactive."}, status=status.HTTP_400_BAD_REQUEST)
 
         ticket.forward_to(
             assignee=assignee,
             forwarded_by=user,
             internal_notes=serializer.validated_data.get("internal_notes", ""),
         )
+        try:
+            from apps.notifications.services import NotificationService
+            NotificationService.send_in_app(
+                recipient=assignee,
+                title="Ticket Forwarded to You",
+                message=f"Ticket '{ticket.subject}' was forwarded to you for review.",
+            )
+        except Exception:
+            pass
         return self.success_response(
-            data=HelpTicketSerializer(ticket).data,
+            data=HelpTicketSerializer(ticket, context={"request": request}).data,
             message=f"Ticket forwarded to {assignee.full_name or assignee.phone_number} successfully.",
         )
 
@@ -208,18 +219,33 @@ class HelpTicketStatusUpdateView(SuccessResponseMixin, APIView):
             from apps.accounts.constants import UserRole
             assignee = (
                 User.objects.filter(id=data["assigned_to"], is_active=True)
-                .filter(Q(is_staff=True) | Q(role__in=[UserRole.TUTOR, UserRole.BOARD_REVIEWER, UserRole.TRAINING_ADMIN, UserRole.SYSTEM_ADMIN]))
+                .filter(Q(is_staff=True) | Q(role__in=[UserRole.TUTOR, UserRole.BOARD_REVIEWER, UserRole.AGENT, UserRole.TRAINING_ADMIN, UserRole.SYSTEM_ADMIN]))
                 .first()
             )
+            if not assignee:
+                return Response(
+                    {"success": False, "message": "Selected assignee is invalid or inactive."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
         ticket.update_status(
             new_status=data["status"],
             response_text=data.get("response", ""),
-            updater=assignee or user,
+            updater=user,
             internal_notes=data.get("internal_notes", ""),
+            assignee=assignee,
         )
+        try:
+            from apps.notifications.services import NotificationService
+            NotificationService.send_in_app(
+                recipient=ticket.user,
+                title="Support Ticket Updated",
+                message=f"Your ticket '{ticket.subject}' is now {ticket.status}.",
+            )
+        except Exception:
+            pass
         return self.success_response(
-            data=HelpTicketSerializer(ticket).data,
+            data=HelpTicketSerializer(ticket, context={"request": request}).data,
             message="Ticket status updated successfully.",
         )
 
@@ -256,7 +282,7 @@ class HelpTicketFeedbackView(SuccessResponseMixin, APIView):
             notes=serializer.validated_data.get("notes", ""),
         )
         return self.success_response(
-            data=HelpTicketSerializer(ticket).data,
+            data=HelpTicketSerializer(ticket, context={"request": request}).data,
             message="Thank you! Your feedback has been recorded.",
         )
 
@@ -290,7 +316,7 @@ class SupportAssignableUsersView(SuccessResponseMixin, APIView):
             )
             .filter(
                 Q(is_staff=True)
-                | Q(role__in=[UserRole.TUTOR, UserRole.BOARD_REVIEWER, UserRole.TRAINING_ADMIN, UserRole.SYSTEM_ADMIN])
+                | Q(role__in=[UserRole.TUTOR, UserRole.BOARD_REVIEWER, UserRole.AGENT, UserRole.TRAINING_ADMIN, UserRole.SYSTEM_ADMIN])
             )
             .order_by("first_name", "last_name")
         )
@@ -306,6 +332,57 @@ class SupportAssignableUsersView(SuccessResponseMixin, APIView):
             for u in users
         ]
         return self.success_response(data=data)
+
+
+class PublicInquiryCreateView(SuccessResponseMixin, generics.CreateAPIView):
+    """POST /api/v1/lms/support/inquiries/ — Submit a public contact inquiry."""
+    permission_classes = [permissions.AllowAny]
+    serializer_class = PublicInquirySerializer
+    queryset = PublicInquiry.objects.all()
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        inquiry = serializer.save()
+        return self.created_response(
+            data=PublicInquirySerializer(inquiry).data,
+            message="Your inquiry has been submitted. Our team will respond shortly.",
+        )
+
+
+class AdminPublicInquiryListUpdateView(SuccessResponseMixin, APIView):
+    """GET / PATCH /api/v1/lms/support/inquiries/admin/ — Admin list & update public inquiries."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def _is_admin(self, user):
+        return (
+            user.is_staff
+            or user.is_superuser
+            or getattr(user, "is_training_admin", False)
+            or getattr(user, "is_system_admin", False)
+            or getattr(user, "role", "") in ("TRAINING_ADMIN", "SYSTEM_ADMIN")
+        )
+
+    def get(self, request, *args, **kwargs):
+        if not self._is_admin(request.user):
+            return Response({"success": False, "message": "Admin access required."}, status=status.HTTP_403_FORBIDDEN)
+        qs = PublicInquiry.objects.all()
+        return self.success_response(data=PublicInquirySerializer(qs, many=True).data)
+
+    def patch(self, request, *args, **kwargs):
+        if not self._is_admin(request.user):
+            return Response({"success": False, "message": "Admin access required."}, status=status.HTTP_403_FORBIDDEN)
+        inquiry_id = request.data.get("id")
+        inquiry = PublicInquiry.objects.filter(id=inquiry_id).first()
+        if not inquiry:
+            return Response({"success": False, "message": "Inquiry not found."}, status=status.HTTP_404_NOT_FOUND)
+        new_status = request.data.get("status")
+        if new_status in ("NEW", "READ", "RESOLVED"):
+            inquiry.status = new_status
+        if "admin_notes" in request.data:
+            inquiry.admin_notes = str(request.data.get("admin_notes") or "")
+        inquiry.save()
+        return self.success_response(data=PublicInquirySerializer(inquiry).data, message="Inquiry updated.")
 
 
 class SupportAnnouncementsView(SuccessResponseMixin, APIView):

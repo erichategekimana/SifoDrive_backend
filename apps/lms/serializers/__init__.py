@@ -61,6 +61,7 @@ from .support_serializers import (
     HelpTicketStatusUpdateSerializer,
     HelpTicketFeedbackSerializer,
     SupportAssignableUserSerializer,
+    PublicInquirySerializer,
     AnnouncementSerializer,
     AnnouncementCreateSerializer,
 )

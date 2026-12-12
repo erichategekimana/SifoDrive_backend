@@ -261,3 +261,77 @@ class AdminBookingCompleteView(SuccessResponseMixin, APIView):
             data=out_serializer.data,
             message=f"Booking {booking.ticket_number} completed with Irembo billing number {booking.irembo_billing_number}.",
         )
+
+
+class AgentBookingOrderListView(SuccessResponseMixin, generics.ListAPIView):
+    """GET /api/v1/booking/agent/orders/ — List booking orders assigned to the logged-in agent."""
+    serializer_class = BookingApplicationListSerializer
+
+    def get_permissions(self):
+        from apps.core.permissions import IsAgent
+        return [IsAuthenticated(), IsAgent()]
+
+    def get_queryset(self):
+        qs = BookingApplication.objects.filter(
+            assigned_agent=self.request.user
+        ).select_related("applicant", "assigned_agent", "preferred_partner_teacher").order_by("-created_at")
+        st = self.request.query_params.get("state")
+        if st and st.upper() != "ALL":
+            qs = qs.filter(state=st.upper())
+        return qs
+
+
+class AgentBookingOrderCompleteView(SuccessResponseMixin, APIView):
+    """POST /api/v1/booking/agent/orders/<uuid:pk>/complete/ — Assigned agent completes booking and earns BOOKING commission."""
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+
+    def get_permissions(self):
+        from apps.core.permissions import IsAgent
+        return [IsAuthenticated(), IsAgent()]
+
+    def post(self, request, pk, *args, **kwargs):
+        from apps.accounts.services import AgentService
+        from apps.accounts.constants import CommissionServiceType
+        try:
+            AgentService.validate_active_agent(request.user, service_type=CommissionServiceType.BOOKING)
+        except ValueError as err:
+            return self.error_response(code="AGENT_NOT_PERMITTED", message=str(err), status_code=status.HTTP_403_FORBIDDEN)
+
+        booking = BookingApplication.objects.filter(id=pk, assigned_agent=request.user).first()
+        if not booking:
+            return self.error_response(code="NOT_FOUND", message="Assigned booking order not found.", status_code=status.HTTP_404_NOT_FOUND)
+
+        serializer = AdminBookingCompleteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        booking = BookingService.complete_booking(
+            booking_id=str(pk),
+            agent=request.user,
+            irembo_billing_number=data["irembo_billing_number"],
+            test_date=data.get("confirmed_test_date"),
+            test_time=data.get("confirmed_test_time"),
+            venue=data.get("confirmed_venue", ""),
+            confirmation_pdf=data.get("confirmation_pdf"),
+            agent_notes=data.get("agent_notes", ""),
+            irembo_application_number=data.get("irembo_application_number", ""),
+            request=request,
+        )
+
+        # Automatically accrue BOOKING commission once for this ticket_number
+        try:
+            AgentService.record_service_commission(
+                agent=request.user,
+                client=booking.applicant,
+                service_type=CommissionServiceType.BOOKING,
+                service_reference=booking.ticket_number,
+                notes=f"Irembo booking {booking.ticket_number} completed",
+            )
+        except ValueError:
+            pass
+
+        out_serializer = BookingApplicationDetailSerializer(booking, context={"request": request})
+        return self.success_response(
+            data=out_serializer.data,
+            message=f"Booking {booking.ticket_number} completed.",
+        )

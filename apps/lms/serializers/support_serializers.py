@@ -2,6 +2,7 @@ import os
 from rest_framework import serializers
 from apps.lms.models import (
     HelpTicket,
+    PublicInquiry,
     TicketCategory,
     TicketFeedbackRating,
     TicketFeedbackResolution,
@@ -79,6 +80,25 @@ class HelpTicketSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         ]
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        if not user or not user.is_authenticated:
+            data["internal_notes"] = ""
+            return data
+        is_admin = (
+            user.is_staff
+            or user.is_superuser
+            or getattr(user, "is_training_admin", False)
+            or getattr(user, "is_system_admin", False)
+            or getattr(user, "role", "") in ("TRAINING_ADMIN", "SYSTEM_ADMIN")
+        )
+        is_assignee = instance.assigned_to_id == user.id
+        if not is_admin and not is_assignee:
+            data["internal_notes"] = ""
+        return data
 
 
 class HelpTicketCreateSerializer(serializers.ModelSerializer):
@@ -266,3 +286,12 @@ class AnnouncementCreateSerializer(serializers.Serializer):
             announcement.cohorts.set(author.assigned_cohorts.filter(is_deleted=False))
 
         return announcement
+
+
+class PublicInquirySerializer(serializers.ModelSerializer):
+    """Serializer for public contact-us inquiries."""
+
+    class Meta:
+        model = PublicInquiry
+        fields = ["id", "name", "phone", "email", "subject", "message", "status", "admin_notes", "created_at", "updated_at"]
+        read_only_fields = ["id", "status", "admin_notes", "created_at", "updated_at"]

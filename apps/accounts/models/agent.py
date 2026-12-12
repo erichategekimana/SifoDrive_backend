@@ -61,6 +61,24 @@ class AgentProfile(UUIDModel, TimeStampedModel):
         help_text=_("Date of the most recent monthly settlement."),
     )
     is_approved = models.BooleanField(_("Is Approved"), default=True)
+    allowed_services = models.JSONField(
+        _("Allowed Services"),
+        default=list,
+        blank=True,
+        help_text=_("List of CommissionServiceType values this agent is permitted to facilitate."),
+    )
+
+    DEFAULT_ALLOWED_SERVICES = [
+        CommissionServiceType.BOOKING,
+        CommissionServiceType.SUBSCRIPTION,
+        CommissionServiceType.EXAM_PURCHASE,
+    ]
+
+    def get_allowed_services(self) -> list:
+        return list(self.allowed_services) if self.allowed_services else list(self.DEFAULT_ALLOWED_SERVICES)
+
+    def can_provide_service(self, service_type: str) -> bool:
+        return service_type in self.get_allowed_services()
 
     class Meta:
         app_label = 'accounts'

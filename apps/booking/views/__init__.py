@@ -17,6 +17,8 @@ from .booking_views import (
     AdminBookingAssignAgentView,
     AdminBookingStatusUpdateView,
     AdminBookingCompleteView,
+    AgentBookingOrderListView,
+    AgentBookingOrderCompleteView,
 )
 
 __all__ = [
@@ -38,4 +40,6 @@ __all__ = [
     "AdminBookingAssignAgentView",
     "AdminBookingStatusUpdateView",
     "AdminBookingCompleteView",
+    "AgentBookingOrderListView",
+    "AgentBookingOrderCompleteView",
 ]

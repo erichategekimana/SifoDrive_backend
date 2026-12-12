@@ -89,6 +89,8 @@ from apps.lms.views.support_views import (  # noqa: F401
     HelpTicketDetailView,
     HelpTicketForwardView,
     HelpTicketStatusUpdateView,
+    PublicInquiryCreateView,
+    AdminPublicInquiryListUpdateView,
     HelpTicketFeedbackView,
     SupportAssignableUsersView,
     SupportAnnouncementsView,

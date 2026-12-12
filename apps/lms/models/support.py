@@ -172,7 +172,7 @@ class HelpTicket(BaseModel):
     def mark_resolved(self, response_text: str, resolver=None):
         self.status = TicketStatus.RESOLVED
         self.response = response_text
-        if resolver:
+        if resolver and not self.assigned_to:
             self.assigned_to = resolver
         self.resolved_at = timezone.now()
         self.save()
@@ -190,19 +190,24 @@ class HelpTicket(BaseModel):
             self.status = TicketStatus.IN_PROGRESS
         self.save()
 
-    def update_status(self, new_status: str, response_text: str = "", updater=None, internal_notes: str = ""):
+    def update_status(self, new_status: str, response_text: str = "", updater=None, internal_notes: str = "", assignee=None):
         self.status = new_status
         if response_text:
             self.response = response_text
-        if updater and not self.assigned_to:
+        if assignee is not None:
+            self.assigned_to = assignee
+        elif updater and not self.assigned_to:
             self.assigned_to = updater
         if internal_notes:
             if self.internal_notes:
                 self.internal_notes += f"\n---\n{internal_notes}"
             else:
                 self.internal_notes = internal_notes
-        if new_status in [TicketStatus.RESOLVED, TicketStatus.CLOSED] and not self.resolved_at:
-            self.resolved_at = timezone.now()
+        if new_status in [TicketStatus.RESOLVED, TicketStatus.CLOSED]:
+            if not self.resolved_at:
+                self.resolved_at = timezone.now()
+        elif new_status in [TicketStatus.OPEN, TicketStatus.IN_PROGRESS, TicketStatus.REOPENED]:
+            self.resolved_at = None
         self.save()
 
     def submit_feedback(self, rating: str, resolution: str, notes: str = ""):
@@ -212,4 +217,35 @@ class HelpTicket(BaseModel):
         self.feedback_submitted_at = timezone.now()
         if resolution == TicketFeedbackResolution.UNSOLVED:
             self.status = TicketStatus.REOPENED
+            self.resolved_at = None
+        elif resolution == TicketFeedbackResolution.SOLVED and self.status == TicketStatus.REOPENED:
+            self.status = TicketStatus.RESOLVED
+            if not self.resolved_at:
+                self.resolved_at = timezone.now()
         self.save()
+
+
+class PublicInquiry(BaseModel):
+    """Public contact-us inquiry submitted by unauthenticated or public visitors."""
+
+    STATUS_CHOICES = [
+        ("NEW", _("New")),
+        ("READ", _("Read")),
+        ("RESOLVED", _("Resolved")),
+    ]
+
+    name = models.CharField(_("Full Name"), max_length=120)
+    phone = models.CharField(_("Phone Number"), max_length=40, blank=True, default="")
+    email = models.EmailField(_("Email Address"), blank=True, default="")
+    subject = models.CharField(_("Subject"), max_length=120, default="general")
+    message = models.TextField(_("Message"))
+    status = models.CharField(_("Status"), max_length=20, choices=STATUS_CHOICES, default="NEW", db_index=True)
+    admin_notes = models.TextField(_("Admin Notes"), blank=True, default="")
+
+    class Meta(BaseModel.Meta):
+        verbose_name = _("Public Inquiry")
+        verbose_name_plural = _("Public Inquiries")
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"[{self.status}] {self.name} - {self.subject}"
