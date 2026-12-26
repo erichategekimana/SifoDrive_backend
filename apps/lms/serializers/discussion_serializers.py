@@ -65,12 +65,17 @@ class DiscussionReplySerializer(serializers.ModelSerializer):
         return obj.created_at.strftime("%b %d, %Y at %H:%M") if obj.created_at else ""
 
     def get_likes_count(self, obj) -> int:
+        if "liked_by" in getattr(obj, "_prefetched_objects_cache", {}):
+            return len(obj._prefetched_objects_cache["liked_by"])
         return obj.liked_by.count()
 
     def get_has_liked(self, obj) -> bool:
         request = self.context.get("request")
         if not request or not request.user or not request.user.is_authenticated:
             return False
+        if "liked_by" in getattr(obj, "_prefetched_objects_cache", {}):
+            uid = request.user.id
+            return any(u.id == uid for u in obj._prefetched_objects_cache["liked_by"])
         return obj.liked_by.filter(id=request.user.id).exists()
 
 
@@ -137,12 +142,17 @@ class DiscussionTopicSerializer(serializers.ModelSerializer):
         return obj.replies.filter(is_deleted=False).count()
 
     def get_likes_count(self, obj) -> int:
+        if "liked_by" in getattr(obj, "_prefetched_objects_cache", {}):
+            return len(obj._prefetched_objects_cache["liked_by"])
         return obj.liked_by.count()
 
     def get_has_liked(self, obj) -> bool:
         request = self.context.get("request")
         if not request or not request.user or not request.user.is_authenticated:
             return False
+        if "liked_by" in getattr(obj, "_prefetched_objects_cache", {}):
+            uid = request.user.id
+            return any(u.id == uid for u in obj._prefetched_objects_cache["liked_by"])
         return obj.liked_by.filter(id=request.user.id).exists()
 
     def get_date(self, obj) -> str:

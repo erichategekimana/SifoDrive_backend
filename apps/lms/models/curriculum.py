@@ -91,10 +91,14 @@ class Curriculum(OrderedModel):
 
     @property
     def course_count(self) -> int:
+        if "_course_count" in self.__dict__:
+            return int(self.__dict__["_course_count"])
         return self.courses.filter(is_deleted=False).count()
 
     @property
     def published_course_count(self) -> int:
+        if "_published_course_count" in self.__dict__:
+            return int(self.__dict__["_published_course_count"])
         return self.courses.filter(is_published=True, is_deleted=False).count()
 
     def publish(self, published_by=None) -> None:
@@ -209,10 +213,14 @@ class Course(OrderedModel):
 
     @property
     def module_count(self) -> int:
+        if "_module_count" in self.__dict__:
+            return int(self.__dict__["_module_count"])
         return self.modules.filter(is_deleted=False).count()
 
     @property
     def lesson_count(self) -> int:
+        if "_lesson_count" in self.__dict__:
+            return int(self.__dict__["_lesson_count"])
         from apps.lms.models.content import Lesson
         return Lesson.objects.filter(
             module__course=self,

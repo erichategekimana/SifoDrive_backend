@@ -128,6 +128,11 @@ class ExamSession(BaseModel):
         indexes = [
             models.Index(fields=['track', 'status']),
             models.Index(fields=['exam', 'student']),
+            models.Index(fields=['student', 'status'], name='ex_sess_stud_stat_idx'),
+            models.Index(fields=['student', 'is_published', '-created_at'], name='ex_sess_stud_pub_idx'),
+            models.Index(fields=['cohort', 'status'], name='ex_sess_cohort_stat_idx'),
+            models.Index(fields=['candidate_phone', 'track', '-created_at'], name='ex_sess_phone_trk_idx'),
+            models.Index(fields=['status', 'expires_at'], name='ex_sess_stat_exp_idx'),
         ]
 
     def __str__(self):
@@ -287,3 +292,8 @@ class ProctoringEvent(BaseModel):
         app_label = 'examinations'
         verbose_name = _('Proctoring Event')
         ordering = ['created_at']
+        indexes = [
+            models.Index(fields=['session', 'created_at'], name='ex_proc_sess_crt_idx'),
+            models.Index(fields=['session', 'is_violation'], name='ex_proc_sess_viol_idx'),
+            models.Index(fields=['session', 'event_type'], name='ex_proc_sess_type_idx'),
+        ]

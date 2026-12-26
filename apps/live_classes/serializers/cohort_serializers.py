@@ -27,6 +27,9 @@ class CohortListSerializer(serializers.ModelSerializer):
     identifier = serializers.SerializerMethodField()
 
     def get_ongoing_student_count(self, obj) -> int:
+        ongoing_map = self.context.get("ongoing_counts_map")
+        if ongoing_map is not None and obj.id in ongoing_map:
+            return ongoing_map[obj.id]
         from apps.live_classes.services import CohortService
         return CohortService.get_ongoing_students_count(obj)
 
@@ -91,6 +94,9 @@ class CohortDetailSerializer(serializers.ModelSerializer):
     identifier = serializers.SerializerMethodField()
 
     def get_ongoing_student_count(self, obj) -> int:
+        ongoing_map = self.context.get("ongoing_counts_map")
+        if ongoing_map is not None and obj.id in ongoing_map:
+            return ongoing_map[obj.id]
         from apps.live_classes.services import CohortService
         return CohortService.get_ongoing_students_count(obj)
 

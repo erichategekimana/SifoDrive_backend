@@ -69,9 +69,10 @@ class AgentProfile(UUIDModel, TimeStampedModel):
     )
 
     DEFAULT_ALLOWED_SERVICES = [
-        CommissionServiceType.BOOKING,
-        CommissionServiceType.SUBSCRIPTION,
         CommissionServiceType.EXAM_PURCHASE,
+        CommissionServiceType.STUDENT_REGISTRATION,
+        CommissionServiceType.ENTERPRISE_REGISTRATION,
+        CommissionServiceType.BOOKING,
     ]
 
     def get_allowed_services(self) -> list:
@@ -119,8 +120,42 @@ class ServiceCommissionConfig(UUIDModel, TimeStampedModel):
         default=500,
         help_text=_("Flat commission earned by agent per completed service."),
     )
+    commission_tiers = models.JSONField(
+        _("Commission Tiers"),
+        default=list,
+        blank=True,
+        help_text=_("Optional quantity or plan-duration commission rules (e.g. for EXAM_PURCHASE)."),
+    )
     is_active = models.BooleanField(_("Is Active"), default=True)
     notes = models.TextField(_("Internal Notes"), blank=True, default="")
+
+    def get_commission_for_purchase(
+        self,
+        exam_count: int = 1,
+        enterprise_duration: str = "",
+    ) -> int:
+        """Resolve commission fee from `commission_tiers` for exam quantity or enterprise duration."""
+        tiers = self.commission_tiers or []
+        dur = (enterprise_duration or "").strip().upper()
+        if dur:
+            for tier in tiers:
+                if str(tier.get("duration") or "").strip().upper() == dur:
+                    try:
+                        return max(0, int(tier.get("commission_rwf", self.commission_fee_rwf)))
+                    except (TypeError, ValueError):
+                        pass
+        qty = max(1, int(exam_count or 1))
+        for tier in tiers:
+            if tier.get("duration"):
+                continue
+            min_q = int(tier.get("min_qty", 1) or 1)
+            max_q = int(tier.get("max_qty", 999999) or 999999)
+            if min_q <= qty <= max_q:
+                try:
+                    return max(0, int(tier.get("commission_rwf", self.commission_fee_rwf)))
+                except (TypeError, ValueError):
+                    pass
+        return self.commission_fee_rwf
 
     class Meta:
         app_label = 'accounts'
@@ -154,6 +189,8 @@ class AgentCommission(UUIDModel, TimeStampedModel):
         related_name="agent_facilitated_services",
         verbose_name=_("Client"),
     )
+    client_display_name = models.CharField(_("Client Name"), max_length=200, blank=True, default="")
+    client_display_phone = models.CharField(_("Client Phone"), max_length=32, blank=True, default="")
     service_type = models.CharField(
         _("Service Type"),
         max_length=30,
@@ -200,6 +237,11 @@ class AgentCommission(UUIDModel, TimeStampedModel):
         verbose_name = _("Agent Commission Record")
         verbose_name_plural = _("Agent Commission Records")
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["agent", "status", "-created_at"], name="acc_agcm_ag_stat_idx"),
+            models.Index(fields=["status", "-created_at"], name="acc_agcm_stat_crt_idx"),
+            models.Index(fields=["payout_batch_id"], name="acc_agcm_batch_idx"),
+        ]
 
     def __str__(self) -> str:
         return f"[{self.status}] {self.agent.phone_number} — {self.service_type}: {self.commission_amount_rwf} RWF"

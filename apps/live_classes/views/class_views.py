@@ -1,7 +1,7 @@
 from datetime import date, time
 import logging
 
-from django.db.models import Q
+from django.db.models import Count, Prefetch, Q
 from django.utils import timezone
 from rest_framework import generics, status
 from rest_framework.exceptions import PermissionDenied
@@ -51,7 +51,7 @@ class LiveClassListCreateView(SuccessResponseMixin, generics.ListCreateAPIView):
     def get_queryset(self):
         user = self.request.user
         today = date.today()
-        qs = LiveClass.objects.select_related("cohort", "tutor", "module", "lesson").all()
+        qs = LiveClass.objects.select_related("cohort", "tutor", "module", "lesson", "created_by").all()
         # Exclude unstarted future sessions belonging to ended cohorts (keep past/completed sessions explorable)
         qs = qs.exclude(
             Q(status=LiveClassStatus.SCHEDULED)
@@ -61,6 +61,9 @@ class LiveClassListCreateView(SuccessResponseMixin, generics.ListCreateAPIView):
         # Role filtering
         if user.role == UserRole.STUDENT:
             from django.utils import timezone
+            from apps.payments.services.payment_service import PaymentService
+            if not PaymentService.has_active_tuition(user):
+                return qs.none()
             today = timezone.now().date()
             student_cohort_ids = list(
                 user.enrolled_cohorts.filter(is_active=True)
@@ -166,7 +169,21 @@ class LiveClassScheduleListCreateView(SuccessResponseMixin, generics.ListCreateA
     def get_queryset(self):
         user = self.request.user
         today = date.today()
-        qs = LiveClassSchedule.objects.select_related("cohort", "tutor", "created_by").filter(is_active=True)
+        qs = (
+            LiveClassSchedule.objects.select_related("cohort", "tutor", "created_by")
+            .filter(is_active=True)
+            .annotate(_total_sessions_count=Count("sessions"))
+            .prefetch_related(
+                Prefetch(
+                    "sessions",
+                    queryset=LiveClass.objects.filter(
+                        scheduled_date__gte=today,
+                        status__in=[LiveClassStatus.SCHEDULED, LiveClassStatus.IN_PROGRESS],
+                    ).order_by("scheduled_date", "start_time"),
+                    to_attr="_upcoming_sessions",
+                )
+            )
+        )
 
         include_ended = str(self.request.query_params.get("include_ended", "")).lower() in ("true", "1")
         if not include_ended:
@@ -177,6 +194,9 @@ class LiveClassScheduleListCreateView(SuccessResponseMixin, generics.ListCreateA
         # Role filtering
         if user.role == UserRole.STUDENT:
             from django.utils import timezone
+            from apps.payments.services.payment_service import PaymentService
+            if not PaymentService.has_active_tuition(user):
+                return qs.none()
             today = timezone.now().date()
             student_cohort_ids = list(
                 user.enrolled_cohorts.filter(is_active=True)
@@ -246,18 +266,25 @@ class LiveClassScheduleDetailView(SuccessResponseMixin, APIView):
         try:
             schedule = LiveClassSchedule.objects.select_related("cohort", "tutor", "created_by").get(id=pk, is_active=True)
         except LiveClassSchedule.DoesNotExist:
-            return self.error_response("Schedule not found.", status_code=404)
+            return self.error_response(code="not_found", message="Schedule not found.", status_code=404)
 
         user = request.user
-        if user.role == UserRole.STUDENT and schedule.cohort:
-            if not user.enrolled_cohorts.filter(id=schedule.cohort_id).exists():
+        if user.role == UserRole.STUDENT:
+            from apps.payments.services.payment_service import PaymentService
+            if not PaymentService.has_active_tuition(user):
+                raise PermissionDenied("Please complete tuition payment to access class schedules.")
+            if schedule.cohort and not user.enrolled_cohorts.filter(id=schedule.cohort_id).exists():
                 raise PermissionDenied("You are not enrolled in the cohort for this schedule.")
         elif user.role == UserRole.TUTOR and schedule.cohort and schedule.tutor != user:
             if not user.assigned_cohorts.filter(id=schedule.cohort_id).exists():
                 raise PermissionDenied("You are not assigned to the cohort for this schedule.")
 
         schedule_data = LiveClassScheduleSerializer(schedule).data
-        sessions = schedule.sessions.all().order_by("scheduled_date", "start_time")
+        sessions = (
+            schedule.sessions.select_related("cohort", "tutor", "module", "lesson", "created_by")
+            .all()
+            .order_by("scheduled_date", "start_time")
+        )
         schedule_data["sessions"] = LiveClassListSerializer(sessions, many=True).data
         return self.success_response(data=schedule_data)
 
@@ -275,14 +302,14 @@ class LiveClassScheduleDetailView(SuccessResponseMixin, APIView):
                 message="Schedule updated successfully.",
             )
         except LiveClassSchedule.DoesNotExist:
-            return self.error_response("Schedule not found.", status_code=404)
+            return self.error_response(code="not_found", message="Schedule not found.", status_code=404)
 
     def delete(self, request, pk, *args, **kwargs):
         try:
             LiveClassService.delete_schedule(schedule_id=str(pk), deleted_by=request.user)
             return self.success_response(message="Schedule and all associated class sessions deleted.")
         except LiveClassSchedule.DoesNotExist:
-            return self.error_response("Schedule not found.", status_code=404)
+            return self.error_response(code="not_found", message="Schedule not found.", status_code=404)
 
 
 def _is_live_class_admin(user) -> bool:
@@ -334,15 +361,25 @@ class LiveClassDetailView(SuccessResponseMixin, generics.RetrieveUpdateDestroyAP
         user = self.request.user
         if user.role == UserRole.TUTOR:
             _assert_tutor_can_access_live_class(user, obj)
-        elif user.role == UserRole.STUDENT and obj.cohort_id:
-            if not user.enrolled_cohorts.filter(id=obj.cohort_id).exists():
+        elif user.role == UserRole.STUDENT:
+            from apps.payments.services.payment_service import PaymentService
+            if not PaymentService.has_active_tuition(user):
+                raise PermissionDenied("Please complete tuition payment to access live classes.")
+            if not obj.is_published:
+                raise PermissionDenied("This live class is not published.")
+            if obj.cohort_id and not user.enrolled_cohorts.filter(id=obj.cohort_id).exists():
                 raise PermissionDenied("You are not enrolled in this class cohort.")
         return obj
 
     def update(self, request, *args, **kwargs):
         partial = kwargs.pop("partial", True)
         instance = self.get_object()
-        serializer = self.get_serializer(instance, data=request.data, partial=partial)
+        payload = request.data.copy() if hasattr(request.data, "copy") else dict(request.data)
+        # Prevent tutors from reassigning class cohort or tutor
+        if request.user.role == UserRole.TUTOR:
+            payload.pop("cohort", None)
+            payload.pop("tutor", None)
+        serializer = self.get_serializer(instance, data=payload, partial=partial)
         serializer.is_valid(raise_exception=True)
         self.perform_update(serializer)
         return self.success_response(
@@ -478,13 +515,12 @@ class LiveClassRecordingView(SuccessResponseMixin, APIView):
             return Response({"detail": "Live class not found."}, status=status.HTTP_404_NOT_FOUND)
 
         user = request.user
-        if user.role == UserRole.TUTOR and live_class.tutor and live_class.tutor != user:
-            if not live_class.cohort or not live_class.cohort.assigned_tutors.filter(id=user.id).exists():
-                raise PermissionDenied("You are not the designated tutor for this live class.")
+        _assert_tutor_can_access_live_class(user, live_class)
 
-        recording_url = request.data.get("recording_url", "").strip()
+        from apps.core.validators import validate_safe_http_url
+        recording_url = validate_safe_http_url(request.data.get("recording_url", ""))
         if not recording_url:
-            return Response({"detail": "Recording URL is required."}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({"detail": "A valid http(s) recording URL is required."}, status=status.HTTP_400_BAD_REQUEST)
 
         live_class.recording_url = recording_url
         if "notes" in request.data and request.data["notes"]:
@@ -522,14 +558,15 @@ class LiveClassDirectRecordingCreateView(SuccessResponseMixin, APIView):
     def post(self, request):
         user = request.user
         class_id = request.data.get("session_id") or request.data.get("class_id")
-        recording_url = (
-            request.data.get("recording_url", "").strip()
-            or request.data.get("google_link", "").strip()
+        from apps.core.validators import validate_safe_http_url
+        recording_url = validate_safe_http_url(
+            request.data.get("recording_url", "")
+            or request.data.get("google_link", "")
         )
 
         if not recording_url:
             return Response(
-                {"detail": "Google recording link is required."},
+                {"detail": "A valid http(s) Google recording link is required."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 

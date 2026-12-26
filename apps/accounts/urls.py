@@ -42,7 +42,10 @@ from .views import (
     AcceptPrivacyPolicyView,
     AcceptTermsOfServiceView,
     AdminDashboardStatsView,
+    AdminEnterpriseRegistrationDetailView,
+    AdminEnterpriseRegistrationListView,
     AdminPlatformAnalyticsView,
+    EnterpriseRegistrationCreateView,
     AdminUserCreateView,
     AdminUserDetailView,
     AdminUserRoleUpdateView,
@@ -56,6 +59,7 @@ from .views import (
     AgentMonthlyPayoutView,
     AgentOnboardClientView,
     AgentPayoutRequestView,
+    AgentApplicationSubmitView,
     EnterpriseBulkEnrollView,
     EnterpriseProfileView,
     EnterpriseStatsView,
@@ -85,8 +89,11 @@ from .views import (
     TutorProfileView,
     TutorStatsView,
     TutorStudentsListView,
+    UserDataErasureView,
+    UserDataExportView,
     UserListView,
     UserProfileView,
+    WithdrawPrivacyConsentView,
 )
 
 app_name = "accounts"
@@ -127,15 +134,18 @@ urlpatterns = [
     path("token/blacklist/", TokenBlacklistView.as_view(), name="token-blacklist"),
 
     # -------------------------------------------------------------------------
-    # Consent
+    # Consent & Data Subject Rights (Rwanda Law No. 058/2021)
     # -------------------------------------------------------------------------
     path("consent/terms/", AcceptTermsOfServiceView.as_view(), name="consent-terms"),
     path("consent/privacy-policy/", AcceptPrivacyPolicyView.as_view(), name="consent-privacy-policy"),
+    path("consent/withdraw/", WithdrawPrivacyConsentView.as_view(), name="consent-withdraw"),
 
     # -------------------------------------------------------------------------
     # Profile & Student Hub
     # -------------------------------------------------------------------------
     path("me/", UserProfileView.as_view(), name="profile"),
+    path("me/export/", UserDataExportView.as_view(), name="data-export"),
+    path("me/delete/", UserDataErasureView.as_view(), name="data-erasure"),
     path("me/student-profile/", StudentProfileView.as_view(), name="student-profile"),
     path("me/student-profile/eligibility/", StudentEligibilityView.as_view(), name="student-eligibility"),
 
@@ -153,6 +163,9 @@ urlpatterns = [
     path("enterprise/profile/", EnterpriseProfileView.as_view(), name="enterprise-profile"),
     path("enterprise/students/", EnterpriseStudentsListView.as_view(), name="enterprise-students"),
     path("enterprise/students/bulk/", EnterpriseBulkEnrollView.as_view(), name="enterprise-bulk-students"),
+    path("enterprise/register/", EnterpriseRegistrationCreateView.as_view(), name="enterprise-register"),
+    path("enterprise/registrations/", AdminEnterpriseRegistrationListView.as_view(), name="enterprise-registrations-list"),
+    path("enterprise/registrations/<uuid:pk>/", AdminEnterpriseRegistrationDetailView.as_view(), name="enterprise-registrations-detail"),
 
     # -------------------------------------------------------------------------
     # Board Reviewer / Integrity Examiner
@@ -189,5 +202,6 @@ urlpatterns = [
     path("agent/dashboard/", AgentDashboardStatsView.as_view(), name="agent-dashboard"),
     path("agent/clients/", AgentClientsListView.as_view(), name="agent-clients"),
     path("agent/payout-request/", AgentPayoutRequestView.as_view(), name="agent-payout-request"),
+    path("agents/apply/", AgentApplicationSubmitView.as_view(), name="agent-public-apply"),
     path("staff/<uuid:staff_id>/message/", StaffDirectMessageView.as_view(), name="staff-direct-message"),
 ]

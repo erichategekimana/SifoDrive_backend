@@ -212,26 +212,42 @@ class CohortService:
     @transaction.atomic
     def enroll_students(cls, cohort: Cohort, student_ids: List[Union[str, int]]) -> Tuple[int, List[str]]:
         """
-        Enroll a list of students into the cohort, respecting max capacity.
-        If max capacity is reached, automatically closes an open cohort.
-        Automatically generates unique Student IDs (SDS + 11 chars) for newly enrolled students.
-        Returns (count_enrolled, warnings).
+        Enroll a list of students into the cohort, respecting tuition payment and max capacity.
+        STRICT RULE: Unpaid students can NEVER be enrolled directly into a cohort regardless of
+        caller role or path. Only students with PAID, CONDITIONAL, or tuition_exempt standing
+        are added to cohort.students.
         """
+        from apps.payments.services.payment_service import PaymentService
+
         normalized_ids = [getattr(s, "id", s) for s in student_ids]
         students = list(User.objects.filter(id__in=normalized_ids, role=UserRole.STUDENT))
-        current_count = cohort.students.count()
-        incoming_count = len(students)
+        eligible_students = []
         warnings = []
+
+        for student in students:
+            if PaymentService.has_active_tuition(student):
+                eligible_students.append(student)
+            else:
+                warnings.append(
+                    f"Cannot enroll {student.full_name or student.phone_number}: tuition is UNPAID. "
+                    "Approve or complete tuition payment first."
+                )
+
+        if not eligible_students:
+            return 0, warnings
+
+        current_count = cohort.students.count()
+        incoming_count = len(eligible_students)
 
         if current_count + incoming_count > cohort.max_capacity:
             warnings.append(
                 f"Enrolling {incoming_count} students will exceed maximum capacity ({cohort.max_capacity})."
             )
 
-        cohort.students.add(*students)
+        cohort.students.add(*eligible_students)
 
         # Autogenerate student ID for any enrolled student who doesn't have one yet
-        for student in students:
+        for student in eligible_students:
             if not student.student_id:
                 cls.assign_student_id(student, cohort)
 
@@ -251,12 +267,24 @@ class CohortService:
     @transaction.atomic
     def enroll_student_in_default_open_cohort(cls, user: User) -> Optional[Cohort]:
         """
-        Automatically enroll a newly registered or upgraded student into the current
-        default 'open' cohort. If the open cohort becomes full, it automatically transitions
-        to 'closed'.
-        Generates and assigns unique Student ID (SDS + 11 chars).
+        Automatically enroll a PAID / CONDITIONAL / exempt student into the current
+        default 'open' cohort. Unpaid students are NEVER enrolled directly — they
+        only receive a temporary seat reservation until tuition payment confirms.
         """
         if user.role != UserRole.STUDENT:
+            return None
+
+        from apps.payments.services.payment_service import PaymentService
+        from apps.payments.models import TuitionConfig
+
+        if not PaymentService.has_active_tuition(user):
+            hold_hours = TuitionConfig.get_active().seat_hold_hours
+            cls.reserve_seat_in_default_open_cohort(user, hold_hours=hold_hours)
+            logger.info(
+                "Blocked direct cohort enrollment for unpaid student %s; reserved %dh seat instead.",
+                str(user.id)[:8],
+                hold_hours,
+            )
             return None
 
         candidate = cls.get_default_open_cohort()
@@ -375,8 +403,16 @@ class CohortService:
         reserved spot is honored as long as the cohort has not ENDED.
         """
         from apps.accounts.models import StudentProfile
+        from apps.payments.services.payment_service import PaymentService
 
         if user.role != UserRole.STUDENT:
+            return None
+
+        if not PaymentService.has_active_tuition(user):
+            logger.warning(
+                "Refused confirm_reserved_or_enroll_student for unpaid student %s.",
+                str(user.id)[:8],
+            )
             return None
 
         if user.enrolled_cohorts.exists():
@@ -504,36 +540,179 @@ class CohortService:
         return user.assigned_cohorts.filter(is_active=True)
 
     @classmethod
+    def get_ongoing_students_counts(cls, cohorts) -> dict:
+        """
+        Batch-compute ongoing student counts for one or more cohorts in ~5–6 SQL queries
+        instead of O(cohorts * students) per-student queries.
+
+        Matches exact semantics of get_ongoing_students_count():
+        - Excludes withdrawn/inactive students (not is_active or status in DEACTIVATED/SUSPENDED/BLACKLISTED).
+        - Excludes students whose overall completion >= 1.0 or foundational completion >= 1.0.
+        """
+        from collections import defaultdict
+        from django.db.models import Q
+        from django.utils import timezone
+        from apps.accounts.constants import AccountStatus, UserRole
+        from apps.accounts.models import StudentProfile
+        from apps.lms.models import Course, Lesson, StudentProgress
+        from apps.payments.models import Transaction
+
+        cohort_ids = [c.id if hasattr(c, "id") else c for c in cohorts]
+        if not cohort_ids:
+            return {}
+
+        counts = {cid: 0 for cid in cohort_ids}
+        excluded_statuses = [
+            AccountStatus.DEACTIVATED,
+            AccountStatus.SUSPENDED,
+            AccountStatus.BLACKLISTED,
+        ]
+
+        # 1. Fetch active non-withdrawn (cohort_id, student_id) pairs
+        pairs = list(
+            Cohort.students.through.objects.filter(
+                cohort_id__in=cohort_ids,
+                user__role=UserRole.STUDENT,
+                user__is_active=True,
+            )
+            .exclude(user__status__in=excluded_statuses)
+            .values_list("cohort_id", "user_id")
+        )
+        if not pairs:
+            return counts
+
+        cohort_to_students = defaultdict(set)
+        all_student_ids = set()
+        for cid, sid in pairs:
+            cohort_to_students[cid].add(sid)
+            all_student_ids.add(sid)
+
+        # 2. Batch tuition check (matches PaymentService.has_active_tuition)
+        paid_student_ids = set(
+            StudentProfile.objects.filter(user_id__in=all_student_ids)
+            .filter(Q(tuition_exempt=True) | Q(tuition_payment_status="PAID"))
+            .values_list("user_id", flat=True)
+        )
+        unchecked_ids = all_student_ids - paid_student_ids
+        if unchecked_ids:
+            paid_student_ids.update(
+                Transaction.objects.filter(
+                    payer_id__in=unchecked_ids,
+                    fee_type="STUDENT_TUITION",
+                    status="SUCCESSFUL",
+                ).values_list("payer_id", flat=True)
+            )
+
+        if not paid_student_ids:
+            # Unpaid students have 0 visible courses -> foundational_completion == 1.0 -> 0 ongoing
+            return counts
+
+        # 3. Active started cohorts for paid students
+        today = timezone.now().date()
+        student_started_cohorts = defaultdict(set)
+        all_started_cohort_ids = set()
+        for sid, cid in (
+            Cohort.students.through.objects.filter(
+                user_id__in=paid_student_ids,
+                cohort__is_active=True,
+            )
+            .filter(Q(cohort__start_date__isnull=True) | Q(cohort__start_date__lte=today))
+            .values_list("user_id", "cohort_id")
+        ):
+            student_started_cohorts[sid].add(cid)
+            all_started_cohort_ids.add(cid)
+
+        if not all_started_cohort_ids:
+            return counts
+
+        # 4. Visible published courses per started cohort via active cohort tutors
+        cohort_to_courses = defaultdict(set)
+        all_course_ids = set()
+        for cid, course_id in (
+            Course.objects.filter(
+                is_deleted=False,
+                is_published=True,
+                curriculum__is_published=True,
+                curriculum__is_deleted=False,
+                tutor_assignments__is_active=True,
+                tutor_assignments__tutor__is_active=True,
+                tutor_assignments__tutor__assigned_cohorts__id__in=all_started_cohort_ids,
+            )
+            .values_list("tutor_assignments__tutor__assigned_cohorts__id", "id")
+            .distinct()
+        ):
+            cohort_to_courses[cid].add(course_id)
+            all_course_ids.add(course_id)
+
+        if not all_course_ids:
+            return counts
+
+        # 5. Published lessons per course (overall + foundational)
+        course_all_lessons = defaultdict(set)
+        course_found_lessons = defaultdict(set)
+        all_lesson_ids = set()
+        for lid, course_id, is_foundational in Lesson.objects.filter(
+            is_deleted=False,
+            module__is_deleted=False,
+            module__is_published=True,
+            module__course__is_published=True,
+            module__course_id__in=all_course_ids,
+        ).values_list("id", "module__course_id", "module__is_foundational"):
+            course_all_lessons[course_id].add(lid)
+            if is_foundational:
+                course_found_lessons[course_id].add(lid)
+            all_lesson_ids.add(lid)
+
+        if not all_lesson_ids:
+            return counts
+
+        # 6. Completed lessons per student
+        student_completed = defaultdict(set)
+        for sid, lid in StudentProgress.objects.filter(
+            student_id__in=paid_student_ids,
+            lesson_id__in=all_lesson_ids,
+            is_completed=True,
+        ).values_list("student_id", "lesson_id"):
+            student_completed[sid].add(lid)
+
+        # Compute completion status per student once
+        student_is_ongoing = {}
+        for sid in all_student_ids:
+            if sid not in paid_student_ids:
+                student_is_ongoing[sid] = False
+                continue
+            visible_courses = set()
+            for scid in student_started_cohorts.get(sid, ()):
+                visible_courses.update(cohort_to_courses.get(scid, ()))
+            if not visible_courses:
+                student_is_ongoing[sid] = False
+                continue
+
+            total_set = set()
+            found_set = set()
+            for course_id in visible_courses:
+                total_set.update(course_all_lessons.get(course_id, ()))
+                found_set.update(course_found_lessons.get(course_id, ()))
+
+            if not found_set:
+                found_set = total_set
+
+            completed_set = student_completed.get(sid, set())
+            overall = round(len(completed_set & total_set) / len(total_set), 4) if total_set else 0.0
+            foundational = round(len(completed_set & found_set) / len(found_set), 4) if found_set else 1.0
+            student_is_ongoing[sid] = not (overall >= 1.0 or foundational >= 1.0)
+
+        for cid, sids in cohort_to_students.items():
+            counts[cid] = sum(1 for sid in sids if student_is_ongoing.get(sid, False))
+
+        return counts
+
+    @classmethod
     def get_ongoing_students_count(cls, cohort: Cohort) -> int:
         """
         Count students in the cohort who have NOT yet completed or withdrawn from the course.
-        A student is considered withdrawn if their account status is DEACTIVATED,
-        SUSPENDED, or BLACKLISTED, or if is_active is False.
-        A student is considered completed if their overall course completion is 100%.
         """
-        from apps.accounts.constants import AccountStatus, UserRole
-        from apps.lms.services import ProgressService
-
-        students = cohort.students.filter(role=UserRole.STUDENT)
-        ongoing_count = 0
-        for student in students:
-            # Check if withdrawn or inactive
-            if not student.is_active or student.status in [
-                AccountStatus.DEACTIVATED,
-                AccountStatus.SUSPENDED,
-                AccountStatus.BLACKLISTED,
-            ]:
-                continue
-
-            # Check if completed
-            completion = ProgressService.get_overall_completion(student)
-            foundational = ProgressService.get_foundational_completion(student)
-            if completion >= 1.0 or foundational >= 1.0:
-                continue
-
-            ongoing_count += 1
-
-        return ongoing_count
+        return cls.get_ongoing_students_counts([cohort]).get(cohort.id, 0)
 
     @classmethod
     def can_deactivate_cohort(cls, cohort: Cohort) -> Tuple[bool, int]:

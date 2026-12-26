@@ -5,14 +5,23 @@ Extends base.py with hardened security, MinIO storage,
 Sentry error tracking, and Gunicorn-ready configuration.
 """
 
+from django.core.exceptions import ImproperlyConfigured
+
 from .base import *  # noqa: F401, F403
 from .base import env
 
 DEBUG = False
 
-# --- Strict Security Headers ---
-SECURE_BROWSER_XSS_FILTER = True
+# --- Fail-Fast Production Safety Guards ---
+if DATABASES["default"]["PASSWORD"] in ("", "sifo_password"):  # noqa: F405
+    raise ImproperlyConfigured("DB_PASSWORD must be set to a strong non-default secret in production.")
+if SMS_PROVIDER == "console":  # noqa: F405
+    raise ImproperlyConfigured("SMS_PROVIDER cannot be 'console' in production.")
+
+# --- Strict Security Headers & Reverse Proxy TLS ---
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"
 SECURE_HSTS_SECONDS = 31536000           # 1 year HSTS
 SECURE_HSTS_INCLUDE_SUBDOMAINS = True
 SECURE_HSTS_PRELOAD = True
@@ -20,12 +29,33 @@ SECURE_SSL_REDIRECT = True               # Force HTTPS
 SESSION_COOKIE_SECURE = True
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"
+SESSION_COOKIE_AGE = 60 * 60 * 12        # 12 hours
 CSRF_COOKIE_SECURE = True
 CSRF_COOKIE_HTTPONLY = True
+CSRF_COOKIE_SAMESITE = "Lax"
+CSRF_TRUSTED_ORIGINS = env.list("CSRF_TRUSTED_ORIGINS", default=[])
 X_FRAME_OPTIONS = "DENY"
 
-# --- File Storage: MinIO ---
-USE_MINIO = True
+# --- File Storage: MinIO / S3 (Django 5.1 STORAGES) ---
+USE_MINIO = env.bool("USE_MINIO", default=True)
+if USE_MINIO:
+    STORAGES = {
+        "default": {
+            "BACKEND": "storages.backends.s3boto3.S3Boto3Storage",
+        },
+        "staticfiles": {
+            "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage",
+        },
+    }
+    AWS_S3_ENDPOINT_URL = env("AWS_S3_ENDPOINT_URL")
+    AWS_ACCESS_KEY_ID = env("AWS_ACCESS_KEY_ID")
+    AWS_SECRET_ACCESS_KEY = env("AWS_SECRET_ACCESS_KEY")
+    AWS_STORAGE_BUCKET_NAME = env("AWS_STORAGE_BUCKET_NAME")
+    AWS_S3_FILE_OVERWRITE = False
+    AWS_DEFAULT_ACL = None
+    AWS_S3_SIGNATURE_VERSION = "s3v4"
+    AWS_QUERYSTRING_AUTH = True
+    AWS_QUERYSTRING_EXPIRE = 3600
 
 # --- Email (SMTP for production) ---
 EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
@@ -63,7 +93,7 @@ CACHES = {
         "LOCATION": env("REDIS_URL"),
         "OPTIONS": {
             "CLIENT_CLASS": "django_redis.client.DefaultClient",
-            "COMPRESSOR": "django_redis.compressor.zlib.ZlibCompressor",
+            "IGNORE_EXCEPTIONS": True,
             "CONNECTION_POOL_KWARGS": {"max_connections": 50},
         },
         "KEY_PREFIX": "sifo_prod",
@@ -71,6 +101,5 @@ CACHES = {
     }
 }
 
-# --- Production Logging (stderr → systemd journal / log aggregator) ---
-LOGGING["handlers"]["console"]["filters"] = []           # noqa: F405
-LOGGING["handlers"]["console"]["level"] = "WARNING"      # noqa: F405
+# --- Production Logging (avoid duplicate WARNING+ output with production_console) ---
+LOGGING["handlers"]["production_console"]["level"] = "WARNING"  # noqa: F405

@@ -1,6 +1,8 @@
 from datetime import date
 from rest_framework import serializers
 
+from apps.core.validators import validate_pdf_upload
+
 from apps.booking.models import (
     BookingApplication,
     BookingState,
@@ -199,14 +201,27 @@ class BookingApplicationDetailSerializer(serializers.ModelSerializer):
         if not request or not request.user or not request.user.is_authenticated:
             return None
 
-        # Decrypt only for admin or applicant themselves
-        is_owner = obj.applicant == request.user
-        is_staff = request.user.is_staff or getattr(request.user, "role", None) in (
-            "SYSTEM_ADMIN", "ENTERPRISE_ADMIN", "BOARD_REVIEWER"
-        )
-        if is_owner or is_staff:
-            return obj.get_decrypted_national_id()
-        return None
+        # Strictly restrict NID decryption to applicant, assigned agent, or SYSTEM_ADMIN
+        user = request.user
+        is_owner = obj.applicant_id == user.id
+        is_assigned_agent = obj.assigned_agent_id == user.id
+        is_sys_admin = user.is_superuser or getattr(user, "role", None) == "SYSTEM_ADMIN"
+        if not (is_owner or is_assigned_agent or is_sys_admin):
+            return None
+
+        nid = obj.get_decrypted_national_id()
+        if nid and not is_owner:
+            try:
+                from apps.audit.services.audit_service import AuditService
+                AuditService.log_nid_access(
+                    accessing_user=user,
+                    target_user=obj.applicant,
+                    reason=f"Booking detail view ({obj.ticket_number})",
+                    request=request,
+                )
+            except Exception:
+                pass
+        return nid
 
 
 class AdminBookingStatusUpdateSerializer(serializers.Serializer):
@@ -226,3 +241,6 @@ class AdminBookingCompleteSerializer(serializers.Serializer):
     confirmed_venue = serializers.CharField(max_length=255, required=False, allow_blank=True)
     confirmation_pdf = serializers.FileField(required=False, allow_null=True)
     agent_notes = serializers.CharField(required=False, allow_blank=True)
+
+    def validate_confirmation_pdf(self, file_obj):
+        return validate_pdf_upload(file_obj, max_size_mb=10)

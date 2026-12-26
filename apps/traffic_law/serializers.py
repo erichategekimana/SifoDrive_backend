@@ -97,6 +97,25 @@ class TrafficSignSerializer(serializers.ModelSerializer):
     def get_related_article_codes(self, obj):
         return [a.article_code for a in obj.related_articles.all()]
 
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        is_staff = bool(
+            user
+            and user.is_authenticated
+            and (
+                user.is_superuser
+                or getattr(user, "role", None) in ("TUTOR", "TRAINING_ADMIN", "SYSTEM_ADMIN")
+            )
+        )
+        if not is_staff:
+            data.pop("correct_choice", None)
+            data.pop("explanation_rw", None)
+            data.pop("explanation_en", None)
+            data.pop("explanation_fr", None)
+        return data
+
 
 class RoadMarkingSerializer(serializers.ModelSerializer):
     related_article_codes = serializers.SerializerMethodField()
@@ -121,6 +140,25 @@ class RoadMarkingSerializer(serializers.ModelSerializer):
     def get_related_article_codes(self, obj):
         return [a.article_code for a in obj.related_articles.all()]
 
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        is_staff = bool(
+            user
+            and user.is_authenticated
+            and (
+                user.is_superuser
+                or getattr(user, "role", None) in ("TUTOR", "TRAINING_ADMIN", "SYSTEM_ADMIN")
+            )
+        )
+        if not is_staff:
+            data.pop("correct_choice", None)
+            data.pop("explanation_rw", None)
+            data.pop("explanation_en", None)
+            data.pop("explanation_fr", None)
+        return data
+
 
 class PoliceEvaluationQuestionSerializer(serializers.ModelSerializer):
     related_article_codes = serializers.SerializerMethodField()
@@ -138,6 +176,25 @@ class PoliceEvaluationQuestionSerializer(serializers.ModelSerializer):
 
     def get_related_article_codes(self, obj):
         return [a.article_code for a in obj.related_articles.all()]
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        is_staff = bool(
+            user
+            and user.is_authenticated
+            and (
+                user.is_superuser
+                or getattr(user, "role", None) in ("TUTOR", "TRAINING_ADMIN", "SYSTEM_ADMIN")
+            )
+        )
+        if not is_staff:
+            data.pop("correct_choice", None)
+            data.pop("explanation_rw", None)
+            data.pop("explanation_en", None)
+            data.pop("explanation_fr", None)
+        return data
 
 
 class TrafficQuestionSerializer(serializers.ModelSerializer):
@@ -165,3 +222,22 @@ class TrafficQuestionSerializer(serializers.ModelSerializer):
 
     def get_related_article_codes(self, obj):
         return [a.article_code for a in obj.related_articles.all()]
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        is_staff = bool(
+            user
+            and user.is_authenticated
+            and (
+                user.is_superuser
+                or getattr(user, "role", None) in ("TUTOR", "TRAINING_ADMIN", "SYSTEM_ADMIN")
+            )
+        )
+        if not is_staff:
+            data.pop("correct_choice", None)
+            data.pop("explanation_rw", None)
+            data.pop("explanation_en", None)
+            data.pop("explanation_fr", None)
+        return data

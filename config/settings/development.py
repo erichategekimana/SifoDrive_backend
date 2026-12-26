@@ -32,15 +32,24 @@ INSTALLED_APPS += [  # noqa: F405
 # --- Debug Toolbar (only shows for internal IPs) ---
 INTERNAL_IPS = ["127.0.0.1", "localhost"]
 
+def _show_debug_toolbar(request):
+    """Only instrument interactive HTML views; never wrap JSON /api/ calls."""
+    if not DEBUG:
+        return False
+    if request.path.startswith("/api/"):
+        return False
+    return "text/html" in request.META.get("HTTP_ACCEPT", "")
+
+
 DEBUG_TOOLBAR_CONFIG = {
-    "SHOW_TOOLBAR_CALLBACK": lambda request: DEBUG,
+    "SHOW_TOOLBAR_CALLBACK": _show_debug_toolbar,
     "SHOW_COLLAPSED": True,
     "SQL_WARNING_THRESHOLD": 100,   # Warn on queries > 100ms
     "IS_RUNNING_TESTS": False,
 }
 
-# --- SQL Logging (Enable to see all queries in console) ---
-LOGGING["loggers"]["django.db.backends"]["level"] = "DEBUG"  # noqa: F405
+# --- SQL Logging (Set SQL_LOG_LEVEL=DEBUG in .env to inspect SQL in console) ---
+LOGGING["loggers"]["django.db.backends"]["level"] = env("SQL_LOG_LEVEL", default="WARNING")  # noqa: F405
 
 # --- CORS: Allow all origins in dev ---
 CORS_ALLOW_ALL_ORIGINS = True
@@ -55,7 +64,14 @@ CELERY_TASK_EAGER_PROPAGATES = True
 
 # --- Use local file storage in dev (no MinIO required) ---
 USE_MINIO = False
-DEFAULT_FILE_STORAGE = "django.core.files.storage.FileSystemStorage"
+STORAGES = {
+    "default": {
+        "BACKEND": "django.core.files.storage.FileSystemStorage",
+    },
+    "staticfiles": {
+        "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage",
+    },
+}
 
 # --- Relaxed password validation in dev ---
 AUTH_PASSWORD_VALIDATORS = []
@@ -71,8 +87,10 @@ REST_FRAMEWORK = {  # noqa: F405
     "DEFAULT_THROTTLE_RATES": {
         "anon": "10000/hour",
         "user": "100000/hour",
+        "login": "1000/hour",
         "otp": "1000/hour",
         "payment": "1000/hour",
+        "public_form": "1000/hour",
     },
 }
 

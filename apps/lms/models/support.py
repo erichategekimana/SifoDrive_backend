@@ -165,6 +165,11 @@ class HelpTicket(BaseModel):
         verbose_name = _("Help Ticket")
         verbose_name_plural = _("Help Tickets")
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["user", "status", "-created_at"], name="lms_tkt_user_stat_idx"),
+            models.Index(fields=["assigned_to", "status", "-created_at"], name="lms_tkt_asgn_stat_idx"),
+            models.Index(fields=["recipient_role", "status", "-created_at"], name="lms_tkt_role_stat_idx"),
+        ]
 
     def __str__(self):
         return f"[{self.status}] {self.subject} ({self.user.phone_number})"

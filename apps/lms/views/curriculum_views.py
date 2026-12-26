@@ -66,8 +66,16 @@ class CurriculumListView(SuccessResponseMixin, generics.ListAPIView):
     ordering = ["sort_order", "-created_at"]
 
     def get_queryset(self):
+        from django.db.models import Count, Q
         user = self.request.user
-        qs = Curriculum.objects.filter(is_deleted=False)
+        qs = Curriculum.objects.filter(is_deleted=False).annotate(
+            _course_count=Count("courses", filter=Q(courses__is_deleted=False), distinct=True),
+            _published_course_count=Count(
+                "courses",
+                filter=Q(courses__is_deleted=False, courses__is_published=True),
+                distinct=True,
+            ),
+        )
         if not (user.is_authenticated and user.role in (
             UserRole.SYSTEM_ADMIN, UserRole.TRAINING_ADMIN, UserRole.TUTOR
         )):
@@ -194,9 +202,21 @@ class CurriculumCoursesListView(SuccessResponseMixin, generics.ListAPIView):
     serializer_class = CourseListSerializer
 
     def get_queryset(self):
+        from django.db.models import Count, Q
         curr_id = self.kwargs["pk"]
         user = self.request.user
-        qs = Course.objects.filter(curriculum_id=curr_id, is_deleted=False)
+        qs = (
+            Course.objects.filter(curriculum_id=curr_id, is_deleted=False)
+            .select_related("curriculum")
+            .annotate(
+                _module_count=Count("modules", filter=Q(modules__is_deleted=False), distinct=True),
+                _lesson_count=Count(
+                    "modules__lessons",
+                    filter=Q(modules__is_deleted=False, modules__lessons__is_deleted=False),
+                    distinct=True,
+                ),
+            )
+        )
         if not (user.is_authenticated and user.role in (
             UserRole.SYSTEM_ADMIN, UserRole.TRAINING_ADMIN, UserRole.TUTOR
         )):
@@ -221,7 +241,19 @@ class CourseListView(SuccessResponseMixin, generics.ListAPIView):
     ordering           = ["sort_order"]
 
     def get_queryset(self):
-        return ContentGateService.get_visible_courses(self.request.user)
+        from django.db.models import Count, Q
+        return (
+            ContentGateService.get_visible_courses(self.request.user)
+            .select_related("curriculum")
+            .annotate(
+                _module_count=Count("modules", filter=Q(modules__is_deleted=False), distinct=True),
+                _lesson_count=Count(
+                    "modules__lessons",
+                    filter=Q(modules__is_deleted=False, modules__lessons__is_deleted=False),
+                    distinct=True,
+                ),
+            )
+        )
 
 
 class CourseCreateView(SuccessResponseMixin, generics.CreateAPIView):
@@ -250,8 +282,20 @@ class CourseDetailView(SuccessResponseMixin, generics.RetrieveAPIView):
     serializer_class   = CourseDetailSerializer
 
     def get_object(self):
+        from django.db.models import Count, Q
         try:
-            course = Course.objects.get(pk=self.kwargs["pk"], is_deleted=False)
+            course = (
+                Course.objects.select_related("curriculum")
+                .annotate(
+                    _module_count=Count("modules", filter=Q(modules__is_deleted=False), distinct=True),
+                    _lesson_count=Count(
+                        "modules__lessons",
+                        filter=Q(modules__is_deleted=False, modules__lessons__is_deleted=False),
+                        distinct=True,
+                    ),
+                )
+                .get(pk=self.kwargs["pk"], is_deleted=False)
+            )
         except Course.DoesNotExist:
             raise NotFound("Course not found.")
         if not _is_content_staff(self.request.user):
@@ -352,6 +396,10 @@ class CourseStatsView(SuccessResponseMixin, APIView):
             course = Course.objects.get(pk=pk)
         except Course.DoesNotExist:
             raise NotFound("Course not found.")
+        if request.user.role == UserRole.TUTOR:
+            from apps.lms.models import TutorCourseAssignment
+            if not TutorCourseAssignment.objects.filter(tutor=request.user, course=course, is_active=True).exists():
+                raise PermissionDenied("You are not assigned to this course.")
         stats = CourseService.get_course_stats(course)
         return self.success_response(data=CourseStatsSerializer(stats).data)
 
@@ -371,6 +419,8 @@ class CourseHomepageView(SuccessResponseMixin, APIView):
 
     def get(self, request, pk, *args, **kwargs):
         course = self.get_course(pk)
+        if not ContentGateService.get_visible_courses(request.user).filter(pk=course.pk).exists():
+            raise PermissionDenied("You do not have access to this course.")
         return self.success_response(data={
             "course_id": str(course.id),
             "title": course.title,
@@ -381,6 +431,10 @@ class CourseHomepageView(SuccessResponseMixin, APIView):
         if not _is_content_staff(request.user):
             raise PermissionDenied("Only tutors and administrators can edit course homepages.")
         course = self.get_course(pk)
+        if request.user.role == UserRole.TUTOR:
+            from apps.lms.models import TutorCourseAssignment
+            if not TutorCourseAssignment.objects.filter(tutor=request.user, course=course, is_active=True).exists():
+                raise PermissionDenied("You are not assigned to edit this course homepage.")
         homepage_data = request.data.get("homepage_data", request.data)
         if not isinstance(homepage_data, dict):
             raise ValidationError({"homepage_data": "Must be a valid JSON dictionary."})

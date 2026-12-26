@@ -75,6 +75,8 @@ class CommissionServiceType(models.TextChoices):
     BOOKING = "BOOKING", _("Driving Test Booking Concierge")
     SUBSCRIPTION = "SUBSCRIPTION", _("Course Subscription")
     EXAM_PURCHASE = "EXAM_PURCHASE", _("Single / Multi Exam Purchase")
+    STUDENT_REGISTRATION = "STUDENT_REGISTRATION", _("Student Registration")
+    ENTERPRISE_REGISTRATION = "ENTERPRISE_REGISTRATION", _("Enterprise Registration")
     LEARNING_FEE = "LEARNING_FEE", _("Tuition / Learning Fee")
     OTHER = "OTHER", _("Other Facilitated Service")
 

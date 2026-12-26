@@ -20,7 +20,7 @@ from datetime import date, datetime, time
 from typing import Optional
 from zoneinfo import ZoneInfo
 
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from django.conf import settings
 from django.utils import timezone
 
@@ -38,36 +38,43 @@ RWANDA_TZ = ZoneInfo("Africa/Kigali")
 
 class PIIEncryptor:
     """
-    AES-256-CBC (Fernet) encryption / decryption for PII fields.
+    Fernet (AES-128-CBC + HMAC-SHA256) encryption / decryption for PII fields,
+    supporting zero-downtime key rotation via MultiFernet.
 
     Used for:
       - User.national_id_encrypted   (Indangamuntu — 16-digit NID)
-      - BookingOrder.national_id_encrypted
+      - BookingApplication.national_id_encrypted
+      - AgentProfile.national_id_number
 
     Compliance: Rwanda Law No 058/2021, Article 40.
-    Key source: settings.PII_ENCRYPTION_KEY (base64-url Fernet key).
-
-    Usage:
-        enc = get_pii_encryptor()
-        token = enc.encrypt("1199800123456789")
-        nid   = enc.decrypt(token)          # "1199800123456789"
-        bad   = enc.decrypt("corrupted")    # None — never raises
+    Key source: settings.PII_ENCRYPTION_KEYS (list/CSV, newest first) or settings.PII_ENCRYPTION_KEY.
     """
 
     def __init__(self) -> None:
-        key = getattr(settings, "PII_ENCRYPTION_KEY", None)
-        if not key:
+        raw_keys = getattr(settings, "PII_ENCRYPTION_KEYS", None)
+        keys = []
+        if isinstance(raw_keys, (list, tuple)):
+            keys = [k.strip() for k in raw_keys if k and str(k).strip()]
+        elif isinstance(raw_keys, str) and raw_keys.strip():
+            keys = [k.strip() for k in raw_keys.split(",") if k.strip()]
+
+        if not keys:
+            single_key = getattr(settings, "PII_ENCRYPTION_KEY", None)
+            if single_key:
+                keys = [single_key.strip()] if isinstance(single_key, str) else [single_key]
+
+        if not keys:
             raise ImproperlyConfigured(
                 "PII_ENCRYPTION_KEY is not set in settings. "
                 "Generate one with: python -c \"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\""
             )
-        if isinstance(key, str):
-            key = key.encode()
-        self._fernet = Fernet(key)
+
+        fernets = [Fernet(k.encode() if isinstance(k, str) else k) for k in keys]
+        self._fernet = MultiFernet(fernets) if len(fernets) > 1 else fernets[0]
 
     def encrypt(self, plaintext: str) -> str:
         """
-        Encrypt plaintext PII.
+        Encrypt plaintext PII with the primary (newest) key.
         Returns a URL-safe base64 Fernet token (str).
         Empty/None input is returned unchanged.
         """
@@ -77,7 +84,7 @@ class PIIEncryptor:
 
     def decrypt(self, ciphertext: str) -> Optional[str]:
         """
-        Decrypt Fernet ciphertext.
+        Decrypt Fernet ciphertext using any configured key.
         Returns None on any failure — never raises.
         Callers must handle None as "decryption not possible".
         """
@@ -91,9 +98,16 @@ class PIIEncryptor:
 
     def re_encrypt(self, ciphertext: str) -> Optional[str]:
         """
-        Decrypt then re-encrypt with the current key.
-        Useful during key rotation.
+        Decrypt with any configured key and re-encrypt with the primary (newest) key.
+        Used for zero-downtime key rotation.
         """
+        if not ciphertext:
+            return None
+        if isinstance(self._fernet, MultiFernet):
+            try:
+                return self._fernet.rotate(ciphertext.encode("utf-8")).decode("utf-8")
+            except (InvalidToken, Exception):
+                return None
         plaintext = self.decrypt(ciphertext)
         if plaintext is None:
             return None
@@ -368,6 +382,54 @@ class SecurityUtils:
 # Convenience wrappers
 def verify_webhook_signature(payload: bytes, signature: str, secret: str) -> bool:
     return SecurityUtils.verify_webhook_signature(payload, signature, secret)
+
+
+def get_client_ip(request) -> str:
+    """
+    Safely extract client IP address.
+    Only trusts X-Forwarded-For when REMOTE_ADDR belongs to settings.TRUSTED_PROXY_IPS,
+    selecting the rightmost untrusted IP to prevent header-spoofing bypasses.
+    """
+    remote_addr = (request.META.get("REMOTE_ADDR") or "").strip()
+    trusted_proxies = set(getattr(settings, "TRUSTED_PROXY_IPS", []) or [])
+    xff = (request.META.get("HTTP_X_FORWARDED_FOR") or "").strip()
+    if xff and remote_addr in trusted_proxies:
+        chain = [ip.strip() for ip in xff.split(",") if ip.strip()]
+        for ip in reversed(chain):
+            if ip not in trusted_proxies:
+                return ip
+        if chain:
+            return chain[0]
+    return remote_addr
+
+
+def redact_otp_in_text(text: str) -> str:
+    """Replace 4-8 digit OTP sequences in SMS text with [REDACTED] before persisting or displaying."""
+    import re
+    if not text:
+        return ""
+    return re.sub(r"(?<!\d)\d{4,8}(?!\d)", "[REDACTED]", str(text))
+
+
+def blacklist_all_user_tokens(user) -> int:
+    """
+    Blacklist all outstanding SimpleJWT refresh tokens for `user`.
+    Used on password change, password reset, account suspension, and session termination.
+    """
+    try:
+        from rest_framework_simplejwt.token_blacklist.models import (
+            BlacklistedToken,
+            OutstandingToken,
+        )
+        tokens = OutstandingToken.objects.filter(user=user)
+        revoked = 0
+        for token in tokens:
+            _, created = BlacklistedToken.objects.get_or_create(token=token)
+            if created:
+                revoked += 1
+        return revoked
+    except Exception:
+        return 0
 
 
 # ===========================================================================

@@ -69,12 +69,30 @@ urlpatterns = [
     # API v1 — All application endpoints
     path("api/v1/", include((api_v1_patterns, "api_v1"))),
 
-    # API Schema (OpenAPI 3.0) — Publicly accessible for frontend / documentation
-    path("api/schema/", SpectacularAPIView.as_view(permission_classes=[permissions.AllowAny]), name="schema"),
-
-    # Interactive API Docs
-    path("api/docs/swagger/", SpectacularSwaggerView.as_view(url_name="schema", permission_classes=[permissions.AllowAny]), name="swagger-ui"),
-    path("api/docs/redoc/", SpectacularRedocView.as_view(url_name="schema", permission_classes=[permissions.AllowAny]), name="redoc"),
+    # API Schema & Docs — Public in DEBUG dev, restricted to admins in production
+    path(
+        "api/schema/",
+        SpectacularAPIView.as_view(
+            permission_classes=[permissions.AllowAny if settings.DEBUG else permissions.IsAdminUser]
+        ),
+        name="schema",
+    ),
+    path(
+        "api/docs/swagger/",
+        SpectacularSwaggerView.as_view(
+            url_name="schema",
+            permission_classes=[permissions.AllowAny if settings.DEBUG else permissions.IsAdminUser],
+        ),
+        name="swagger-ui",
+    ),
+    path(
+        "api/docs/redoc/",
+        SpectacularRedocView.as_view(
+            url_name="schema",
+            permission_classes=[permissions.AllowAny if settings.DEBUG else permissions.IsAdminUser],
+        ),
+        name="redoc",
+    ),
 ]
 
 

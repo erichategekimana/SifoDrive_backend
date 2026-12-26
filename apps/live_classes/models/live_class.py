@@ -105,6 +105,9 @@ class LiveClass(BaseModel):
         indexes = [
             models.Index(fields=["scheduled_date", "status"], name="lc_date_status_idx"),
             models.Index(fields=["cohort", "scheduled_date"], name="lc_cohort_date_idx"),
+            models.Index(fields=["tutor", "scheduled_date"], name="lc_tutor_date_idx"),
+            models.Index(fields=["cohort", "is_published", "scheduled_date"], name="lc_coh_pub_date_idx"),
+            models.Index(fields=["schedule", "scheduled_date", "status"], name="lc_sched_date_stat_idx"),
         ]
 
     def __str__(self):

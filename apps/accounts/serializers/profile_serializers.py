@@ -3,6 +3,7 @@ from django.contrib.auth import get_user_model
 from django.utils import timezone
 from rest_framework import serializers
 
+from apps.core.validators import validate_image_upload
 from apps.accounts.constants import UserRole
 from apps.accounts.models import StudentProfile
 
@@ -38,38 +39,55 @@ class UserProfileSerializer(serializers.ModelSerializer):
 
     def _get_student_profile(self, obj):
         if not hasattr(obj, "_cached_student_profile"):
-            obj._cached_student_profile = (
-                StudentProfile.objects.select_related("reserved_cohort")
-                .filter(user=obj)
-                .first()
-            )
+            fields_cache = getattr(obj._state, "fields_cache", {})
+            if "student_profile" in fields_cache:
+                obj._cached_student_profile = fields_cache["student_profile"]
+            else:
+                obj._cached_student_profile = (
+                    StudentProfile.objects.select_related("reserved_cohort")
+                    .filter(user=obj)
+                    .first()
+                )
         return obj._cached_student_profile
 
     def _get_enrolled_cohort(self, obj):
         if not hasattr(obj, "_cached_enrolled_cohort"):
-            obj._cached_enrolled_cohort = (
-                obj.enrolled_cohorts.filter(is_active=True).exclude(status="ended").order_by("-start_date").first()
-                or obj.enrolled_cohorts.order_by("-start_date").first()
+            cohorts = list(obj.enrolled_cohorts.order_by("-start_date"))
+            active_non_ended = next(
+                (c for c in cohorts if c.is_active and c.status != "ended"),
+                None,
             )
+            obj._cached_enrolled_cohort = active_non_ended or (cohorts[0] if cohorts else None)
         return obj._cached_enrolled_cohort
+
+    def _has_active_tuition(self, obj) -> bool:
+        if not hasattr(obj, "_cached_has_active_tuition"):
+            from apps.payments.services.payment_service import PaymentService
+            obj._cached_has_active_tuition = PaymentService.has_active_tuition(obj)
+        return obj._cached_has_active_tuition
 
     def get_enrollment_status(self, obj) -> str:
         if obj.role != UserRole.STUDENT:
             return "NOT_APPLICABLE"
+        profile = self._get_student_profile(obj)
+        has_tuition = self._has_active_tuition(obj)
+
+        # Unpaid students can never be considered ENROLLED, even if linked to a cohort
+        if not has_tuition:
+            if profile and profile.reserved_cohort_id and profile.reservation_expires_at:
+                if profile.reservation_expires_at > timezone.now():
+                    return "SEAT_RESERVED"
+                return "RESERVATION_EXPIRED"
+            return "UNENROLLED"
+
         cohort = self._get_enrolled_cohort(obj)
         if cohort is not None:
             today = timezone.now().date()
             if cohort.status == "ended" or not cohort.is_active or (cohort.end_date and today > cohort.end_date):
                 return "ENDED"
             return "ENROLLED"
-        profile = self._get_student_profile(obj)
-        if profile and (profile.tuition_exempt or profile.tuition_payment_status in ("PAID", "CONDITIONAL")):
-            return "ENROLLED"
-        if profile and profile.reserved_cohort_id and profile.reservation_expires_at:
-            if profile.reservation_expires_at > timezone.now():
-                return "SEAT_RESERVED"
-            return "RESERVATION_EXPIRED"
-        return "UNENROLLED"
+
+        return "ENROLLED"
 
     def get_tuition_payment_status(self, obj):
         if obj.role != UserRole.STUDENT:
@@ -77,8 +95,7 @@ class UserProfileSerializer(serializers.ModelSerializer):
         profile = self._get_student_profile(obj)
         if profile and profile.tuition_payment_status:
             return profile.tuition_payment_status
-        from apps.payments.services.payment_service import PaymentService
-        return "PAID" if PaymentService.has_active_tuition(obj) else "UNPAID"
+        return "PAID" if self._has_active_tuition(obj) else "UNPAID"
 
     def get_tuition_payment_method(self, obj):
         if obj.role != UserRole.STUDENT:
@@ -130,7 +147,7 @@ class UserProfileSerializer(serializers.ModelSerializer):
         return "ACTIVE"
 
     def get_reserved_cohort_name(self, obj):
-        if obj.role != UserRole.STUDENT or self._get_enrolled_cohort(obj) is not None:
+        if obj.role != UserRole.STUDENT or (self._has_active_tuition(obj) and self._get_enrolled_cohort(obj) is not None):
             return None
         profile = self._get_student_profile(obj)
         if profile and profile.reserved_cohort_id and profile.reserved_cohort:
@@ -138,7 +155,7 @@ class UserProfileSerializer(serializers.ModelSerializer):
         return None
 
     def get_reserved_cohort_start_date(self, obj):
-        if obj.role != UserRole.STUDENT or self._get_enrolled_cohort(obj) is not None:
+        if obj.role != UserRole.STUDENT or (self._has_active_tuition(obj) and self._get_enrolled_cohort(obj) is not None):
             return None
         profile = self._get_student_profile(obj)
         if profile and profile.reserved_cohort_id and profile.reserved_cohort and profile.reserved_cohort.start_date:
@@ -146,7 +163,7 @@ class UserProfileSerializer(serializers.ModelSerializer):
         return None
 
     def get_reserved_cohort_end_date(self, obj):
-        if obj.role != UserRole.STUDENT or self._get_enrolled_cohort(obj) is not None:
+        if obj.role != UserRole.STUDENT or (self._has_active_tuition(obj) and self._get_enrolled_cohort(obj) is not None):
             return None
         profile = self._get_student_profile(obj)
         if profile and profile.reserved_cohort_id and profile.reserved_cohort and profile.reserved_cohort.end_date:
@@ -154,7 +171,7 @@ class UserProfileSerializer(serializers.ModelSerializer):
         return None
 
     def get_reservation_expires_at(self, obj):
-        if obj.role != UserRole.STUDENT or self._get_enrolled_cohort(obj) is not None:
+        if obj.role != UserRole.STUDENT or (self._has_active_tuition(obj) and self._get_enrolled_cohort(obj) is not None):
             return None
         profile = self._get_student_profile(obj)
         if profile and profile.reservation_expires_at:
@@ -166,8 +183,10 @@ class UserProfileSerializer(serializers.ModelSerializer):
         return int(TuitionConfig.get_active().tuition_fee_rwf)
 
     def get_has_active_tuition(self, obj) -> bool:
-        from apps.payments.services.payment_service import PaymentService
-        return PaymentService.has_active_tuition(obj)
+        return self._has_active_tuition(obj)
+
+    def validate_profile_photo(self, file_obj):
+        return validate_image_upload(file_obj, max_size_mb=5)
 
     class Meta:
         model = User

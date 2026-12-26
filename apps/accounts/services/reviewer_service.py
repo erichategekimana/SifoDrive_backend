@@ -48,35 +48,45 @@ class ReviewerService:
         from apps.examinations.models import ExamSession, ExamSessionStatus
 
         profile = cls.get_profile(user)
-        sessions = ExamSession.objects.all()
-        finished = sessions.exclude(status__in=[ExamSessionStatus.ACTIVE, ExamSessionStatus.PENDING])
-        student = finished.filter(track__in=ExamSession.REVIEWED_TRACKS)
-        public = finished.filter(track__in=("PUBLIC", "GUEST"))
-
-        queue = sessions.filter(
+        finished_q = ~Q(status__in=[ExamSessionStatus.ACTIVE, ExamSessionStatus.PENDING])
+        student_q = finished_q & Q(track__in=ExamSession.REVIEWED_TRACKS)
+        public_q = finished_q & Q(track__in=("PUBLIC", "GUEST"))
+        queue_q = Q(
             track__in=ExamSession.REVIEWED_TRACKS,
             status__in=[ExamSessionStatus.SUBMITTED, ExamSessionStatus.BOARD_REVIEW, ExamSessionStatus.FLAGGED],
         )
-        mine = sessions.filter(board_reviewer=user)
+        mine_q = Q(board_reviewer=user)
 
-        def pass_rate(qs) -> float:
-            agg = qs.aggregate(total=Count("id"), passed=Count("id", filter=Q(passed=True)))
-            return round(agg["passed"] * 100 / agg["total"], 1) if agg["total"] else 0.0
+        agg = ExamSession.objects.aggregate(
+            mine_total=Count("id", filter=mine_q),
+            mine_approved=Count("id", filter=mine_q & Q(board_decision="APPROVE")),
+            mine_rejected=Count("id", filter=mine_q & Q(board_decision="REJECT")),
+            queue_total=Count("id", filter=queue_q),
+            queue_flagged=Count("id", filter=queue_q & Q(status=ExamSessionStatus.FLAGGED)),
+            student_total=Count("id", filter=student_q),
+            student_passed=Count("id", filter=student_q & Q(passed=True)),
+            public_total=Count("id", filter=public_q),
+            public_passed=Count("id", filter=public_q & Q(passed=True)),
+            avg_integrity=Avg("integrity_score", filter=student_q),
+        )
+
+        student_total = agg["student_total"] or 0
+        public_total = agg["public_total"] or 0
 
         return {
             "reviewer_code": profile.reviewer_code,
             "inspector_badge_number": profile.inspector_badge_number,
             "accreditation_authority": profile.accreditation_authority,
-            "total_reviews_completed": max(profile.total_reviews_completed, mine.count()),
-            "total_certifications_approved": max(profile.total_certifications_approved, mine.filter(board_decision="APPROVE").count()),
-            "total_violations_confirmed": max(profile.total_violations_confirmed, mine.filter(board_decision="REJECT").count()),
-            "pending_queue_count": queue.count(),
-            "flagged_count": queue.filter(status=ExamSessionStatus.FLAGGED).count(),
-            "student_attempts": student.count(),
-            "student_pass_rate": pass_rate(student),
-            "public_attempts": public.count(),
-            "public_pass_rate": pass_rate(public),
-            "avg_integrity_score": round(student.aggregate(v=Avg("integrity_score"))["v"] or 100, 1),
+            "total_reviews_completed": max(profile.total_reviews_completed, agg["mine_total"] or 0),
+            "total_certifications_approved": max(profile.total_certifications_approved, agg["mine_approved"] or 0),
+            "total_violations_confirmed": max(profile.total_violations_confirmed, agg["mine_rejected"] or 0),
+            "pending_queue_count": agg["queue_total"] or 0,
+            "flagged_count": agg["queue_flagged"] or 0,
+            "student_attempts": student_total,
+            "student_pass_rate": round((agg["student_passed"] or 0) * 100 / student_total, 1) if student_total else 0.0,
+            "public_attempts": public_total,
+            "public_pass_rate": round((agg["public_passed"] or 0) * 100 / public_total, 1) if public_total else 0.0,
+            "avg_integrity_score": round(agg["avg_integrity"] or 100, 1),
             "is_active": profile.is_active_reviewer,
         }
 

@@ -129,15 +129,18 @@ class NotificationService:
 
         if getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False):
             # Run synchronously
-            SMSDispatcherService.send_sms(
+            result = SMSDispatcherService.send_sms(
                 phone_number=phone_number,
                 message=message,
                 message_type=message_type,
                 parent_notification=notification,
             )
             if notification:
-                notification.status = NotificationStatus.SENT
-                notification.sent_at = timezone.now()
+                if result.success:
+                    notification.status = NotificationStatus.SENT
+                    notification.sent_at = timezone.now()
+                else:
+                    notification.status = NotificationStatus.FAILED
                 notification.save(update_fields=["status", "sent_at", "updated_at"])
         else:
             # Queue to Celery
@@ -150,6 +153,111 @@ class NotificationService:
             if notification:
                 notification.status = NotificationStatus.QUEUED
                 notification.save(update_fields=["status", "updated_at"])
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Automated Event Confirmation SMS (Template-Driven & Rate-Limited)
+    # ──────────────────────────────────────────────────────────────────────────
+
+    @classmethod
+    def trigger_automated_sms(
+        cls,
+        notification_type: str,
+        phone_number: str,
+        context: Optional[Dict[str, Any]] = None,
+        recipient: Optional[User] = None,
+        language: Optional[str] = None,
+        action_url: str = "",
+        max_per_hour: int = 3,
+    ) -> Dict[str, Any]:
+        """
+        Reusable entry point for automated confirmation SMS (Service Booking,
+        Agent Registration, Institution Registration, etc.).
+
+        - Respects DB NotificationTemplate `is_active` toggle (admin can turn off any event).
+        - Respects user `NotificationPreference.sms_enabled` when `recipient` is supplied.
+        - Enforces per-phone hourly rate limit so public forms cannot be abused for SMS bombing.
+        - Non-blocking: catches errors and returns structured status without failing the caller.
+        """
+        from django.core.cache import cache
+        from apps.core.utils import PhoneNumberUtils
+
+        ctx = context or {}
+        normalized_phone = PhoneNumberUtils.normalize(phone_number or "", default_region="RW")
+        if not normalized_phone:
+            return {"sent": False, "skipped": True, "reason": "invalid_phone"}
+
+        # Resolve language & opt-out preference for registered users
+        lang = language
+        if recipient is not None:
+            try:
+                prefs = recipient.notification_preferences
+                if not prefs.sms_enabled:
+                    logger.info("Automated SMS skipped (user opted out) | type=%s user=%s", notification_type, recipient.id)
+                    return {"sent": False, "skipped": True, "reason": "user_opted_out"}
+                if not lang:
+                    lang = prefs.preferred_language
+            except (NotificationPreference.DoesNotExist, AttributeError):
+                pass
+        lang = lang if lang in ("rw", "en", "fr") else "rw"
+
+        # Check admin template toggle
+        if not TemplateService.is_event_sms_enabled(notification_type, language=lang):
+            logger.info("Automated SMS skipped (disabled by template) | type=%s lang=%s", notification_type, lang)
+            return {"sent": False, "skipped": True, "reason": "disabled_by_template"}
+
+        # Per-phone + event hourly rate limit
+        if max_per_hour and max_per_hour > 0:
+            rl_key = f"auto_sms_rl:{notification_type}:{normalized_phone}"
+            current_count = cache.get(rl_key, 0)
+            if current_count >= max_per_hour:
+                logger.warning(
+                    "Automated SMS rate-limited | type=%s phone=…%s count=%s",
+                    notification_type,
+                    normalized_phone[-4:],
+                    current_count,
+                )
+                return {"sent": False, "skipped": True, "reason": "rate_limited"}
+            cache.set(rl_key, current_count + 1, timeout=3600)
+
+        title_en, body_en = TemplateService.render(
+            notification_type=notification_type,
+            channel=NotificationChannel.SMS,
+            language="en",
+            context=ctx,
+        )
+        title_rw, body_rw = TemplateService.render(
+            notification_type=notification_type,
+            channel=NotificationChannel.SMS,
+            language="rw",
+            context=ctx,
+        )
+        body = body_rw if lang == "rw" else body_en
+
+        notification = None
+        if recipient is not None:
+            notification = Notification.objects.create(
+                recipient=recipient,
+                recipient_phone=normalized_phone,
+                recipient_email=recipient.email or "",
+                notification_type=notification_type,
+                channel=NotificationChannel.SMS,
+                priority=NotificationPriority.NORMAL,
+                title=title_en,
+                title_rw=title_rw,
+                body=body_en,
+                body_rw=body_rw,
+                action_url=action_url,
+                metadata=ctx,
+                status=NotificationStatus.PENDING,
+            )
+
+        cls._queue_or_send_sms(
+            phone_number=normalized_phone,
+            message=body,
+            message_type=notification_type,
+            notification=notification,
+        )
+        return {"sent": True, "skipped": False, "reason": "dispatched", "language": lang}
 
     # ──────────────────────────────────────────────────────────────────────────
     # Domain Convenience Methods

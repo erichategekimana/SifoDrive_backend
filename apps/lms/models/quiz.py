@@ -322,10 +322,20 @@ class Quiz(BaseModel):
 
     @property
     def question_count(self) -> int:
+        if "_question_count" in self.__dict__:
+            return int(self.__dict__["_question_count"])
+        if "items" in getattr(self, "_prefetched_objects_cache", {}):
+            return len(self._prefetched_objects_cache["items"])
         return self.items.count()
 
     @property
     def calculated_total_points(self) -> int:
+        if "_calculated_total_points" in self.__dict__:
+            val = self.__dict__["_calculated_total_points"]
+            return int(val) if val is not None else self.total_score
+        if "items" in getattr(self, "_prefetched_objects_cache", {}):
+            items = self._prefetched_objects_cache["items"]
+            return sum(i.points for i in items) if items else self.total_score
         total = self.items.aggregate(total=models.Sum("points"))["total"]
         return total if total is not None else self.total_score
 
@@ -555,6 +565,11 @@ class QuizSubmission(BaseModel):
         verbose_name = _("Quiz Submission")
         verbose_name_plural = _("Quiz Submissions")
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["student", "quiz"], name="lms_qsub_stud_quiz_idx"),
+            models.Index(fields=["quiz", "cohort", "-created_at"], name="lms_qsub_quiz_coh_idx"),
+            models.Index(fields=["quiz", "is_flagged"], name="lms_qsub_quiz_flag_idx"),
+        ]
 
     def __str__(self) -> str:
         return f"{self.student.phone_number} - {self.quiz.title} (Attempt #{self.attempt_number})"

@@ -23,7 +23,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libcairo2 \
     libpangocairo-1.0-0 \
     libgdk-pixbuf2.0-0 \
-    libffi-dev \
     shared-mime-info \
     && rm -rf /var/lib/apt/lists/*
 
@@ -34,7 +33,7 @@ WORKDIR /app
 # ---------------------------------------------------------------------------
 FROM base AS development
 
-COPY requirements/development.txt requirements/development.txt
+COPY requirements/ requirements/
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements/development.txt
 
@@ -53,18 +52,21 @@ FROM base AS production
 RUN groupadd --gid 1001 sifo && \
     useradd --uid 1001 --gid sifo --shell /bin/bash --create-home sifo
 
-COPY requirements/production.txt requirements/production.txt
+COPY requirements/ requirements/
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements/production.txt
 
 COPY --chown=sifo:sifo . .
 
-# Collect static files
-RUN python manage.py collectstatic --noinput --settings=config.settings.production 2>/dev/null || true
-
 USER sifo
 
+# Collect static files as non-root user
+RUN mkdir -p /app/staticfiles && python manage.py collectstatic --noinput --settings=config.settings.base || true
+
 EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/traffic-law/categories/', timeout=3)" || exit 1
 
 CMD ["gunicorn", "config.wsgi:application", \
      "--bind", "0.0.0.0:8000", \

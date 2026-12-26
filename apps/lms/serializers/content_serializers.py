@@ -6,6 +6,7 @@ Serializers for road signs, lessons, lesson bookmarks, and lesson questions.
 
 from rest_framework import serializers
 
+from apps.core.validators import validate_lesson_media_upload, validate_safe_http_url
 from apps.lms.models import Lesson, LessonBookmark, LessonContent, LessonQuestion
 from .road_sign_serializers import RoadSignSerializer
 from .quiz_serializers import QuizQuestionDetailSerializer
@@ -39,6 +40,12 @@ class LessonContentWriteSerializer(serializers.ModelSerializer):
             "media_file", "media_url",
         ]
 
+    def validate_media_file(self, file_obj):
+        return validate_lesson_media_upload(file_obj, max_size_mb=50)
+
+    def validate_media_url(self, value):
+        return validate_safe_http_url(value)
+
 
 # ===========================================================================
 # Lesson
@@ -62,6 +69,8 @@ class LessonListSerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "question_count", "content_count", "content_types", "is_completed"]
 
     def get_content_types(self, obj):
+        if "contents" in getattr(obj, "_prefetched_objects_cache", {}):
+            return list(dict.fromkeys(c.content_type for c in obj._prefetched_objects_cache["contents"]))
         return list(obj.contents.values_list("content_type", flat=True).distinct())
 
     def get_is_completed(self, obj):
@@ -230,9 +239,26 @@ class LessonBookmarkSerializer(serializers.ModelSerializer):
 # ===========================================================================
 
 class LessonQuestionSerializer(serializers.ModelSerializer):
-    question_detail = QuizQuestionDetailSerializer(source="question", read_only=True)
+    question_detail = serializers.SerializerMethodField()
 
     class Meta:
         model = LessonQuestion
         fields = ["id", "lesson", "question", "sort_order", "question_detail"]
         read_only_fields = ["id"]
+
+    def get_question_detail(self, obj):
+        request = self.context.get("request")
+        user = getattr(request, "user", None) if request else None
+        is_content_staff = bool(
+            user
+            and user.is_authenticated
+            and (
+                user.is_superuser
+                or getattr(user, "role", None) in ("TUTOR", "TRAINING_ADMIN", "SYSTEM_ADMIN")
+            )
+        )
+        data = QuizQuestionDetailSerializer(obj.question, context=self.context).data
+        if not is_content_staff:
+            for secret_field in ("correct_option", "correct_text", "explanation", "explanation_kinyarwanda"):
+                data.pop(secret_field, None)
+        return data

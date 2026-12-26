@@ -141,7 +141,15 @@ class QuizQuestionItemSerializer(serializers.ModelSerializer):
         data = super().to_representation(instance)
         request = self.context.get("request")
         user = getattr(request, "user", None)
-        if user and user.is_authenticated and user.role in (UserRole.STUDENT, UserRole.GUEST):
+        is_content_staff = bool(
+            user
+            and user.is_authenticated
+            and (
+                user.is_superuser
+                or user.role in (UserRole.TUTOR, UserRole.TRAINING_ADMIN, UserRole.SYSTEM_ADMIN)
+            )
+        )
+        if not is_content_staff:
             data.pop("correct_option", None)
             data.pop("explanation", None)
             data.pop("explanation_kinyarwanda", None)
@@ -182,27 +190,36 @@ class QuizListSerializer(serializers.ModelSerializer):
     my_score = serializers.SerializerMethodField()
 
     def _is_submission_disclosed(self, sub) -> bool:
+        if hasattr(sub, "_cached_disclosed"):
+            return sub._cached_disclosed
         from django.utils import timezone
         quiz = sub.quiz
         cohort = sub.cohort
         sched = None
         if quiz and cohort:
-            from apps.lms.models import CohortQuizSchedule
-            sched = CohortQuizSchedule.objects.filter(cohort=cohort, quiz=quiz).first()
+            by_pair = self.context.get("cohort_schedules_by_pair")
+            if by_pair is not None:
+                sched = by_pair.get((quiz.id, cohort.id))
+            else:
+                from apps.lms.models import CohortQuizSchedule
+                sched = CohortQuizSchedule.objects.filter(cohort=cohort, quiz=quiz).first()
         if (quiz and getattr(quiz, "release_grades_immediately", False)) or (
             sched and getattr(sched, "release_grades_immediately", False)
         ):
+            sub._cached_disclosed = True
             return True
         now = timezone.now()
         effective_open = (sched and sched.open_date) or (quiz and quiz.open_date)
         effective_deadline = (sched and (sched.extended_deadline or sched.deadline)) or (quiz and quiz.deadline)
         if effective_open and effective_open > now:
+            sub._cached_disclosed = False
             return False
         if effective_deadline and effective_deadline > now:
+            sub._cached_disclosed = False
             return False
-        if sched:
-            return bool(getattr(sched, "grades_published", False))
-        return False
+        res = bool(getattr(sched, "grades_published", False)) if sched else False
+        sub._cached_disclosed = res
+        return res
 
     def get_grades_published(self, obj):
         if getattr(obj, "release_grades_immediately", False):
@@ -210,6 +227,18 @@ class QuizListSerializer(serializers.ModelSerializer):
         request = self.context.get("request")
         user = getattr(request, "user", None)
         cohort_param = request.query_params.get("cohort") or request.query_params.get("cohort_id") if request else None
+        by_quiz = self.context.get("cohort_schedules_by_quiz")
+        user_cohort_ids = self.context.get("user_cohort_ids")
+
+        if by_quiz is not None:
+            scheds = by_quiz.get(obj.id, [])
+            if cohort_param and str(cohort_param) not in ("undefined", "null", "all", ""):
+                sched = next((s for s in scheds if str(s.cohort_id) == str(cohort_param)), None)
+                return bool(sched and (sched.grades_published or getattr(sched, "release_grades_immediately", False)))
+            if user and user.is_authenticated and user.role in (UserRole.STUDENT, UserRole.TUTOR):
+                return any(s.cohort_id in user_cohort_ids and s.grades_published for s in scheds)
+            return any(s.grades_published for s in scheds)
+
         if cohort_param and str(cohort_param) not in ("undefined", "null", "all", ""):
             sched = obj.cohort_schedules.filter(cohort_id=cohort_param).first()
             return bool(sched and (sched.grades_published or getattr(sched, "release_grades_immediately", False)))
@@ -256,7 +285,27 @@ class QuizListSerializer(serializers.ModelSerializer):
             return obj.id not in unlocked_quiz_ids
         request = self.context.get("request")
         user = getattr(request, "user", None)
+        by_quiz = self.context.get("cohort_schedules_by_quiz")
+        user_cohort_ids = self.context.get("user_cohort_ids")
+
         if user and user.is_authenticated:
+            if by_quiz is not None and user_cohort_ids is not None:
+                if user.role == UserRole.TUTOR:
+                    target_ids = user_cohort_ids
+                    cohort_param = request.query_params.get("cohort") if request else None
+                    if cohort_param:
+                        target_ids = {cid for cid in target_ids if str(cid) == str(cohort_param)}
+                    if not target_ids:
+                        return True
+                    sch = next((s for s in by_quiz.get(obj.id, []) if s.cohort_id in target_ids), None)
+                    return (sch.is_locked or (not sch.is_published)) if sch else True
+                elif user.role in (UserRole.STUDENT, UserRole.GUEST):
+                    if not user_cohort_ids:
+                        return True
+                    sch = next((s for s in by_quiz.get(obj.id, []) if s.cohort_id in user_cohort_ids), None)
+                    return (sch.is_locked or (not sch.is_published)) if sch else True
+                return False
+
             if user.role == UserRole.TUTOR:
                 tutor_cohorts = user.assigned_cohorts.filter(is_active=True)
                 cohort_param = request.query_params.get("cohort") if request else None
@@ -452,8 +501,12 @@ class QuizSubmissionSerializer(serializers.ModelSerializer):
         cohort = getattr(obj, "cohort", None)
         sched = None
         if quiz and cohort:
-            from apps.lms.models import CohortQuizSchedule
-            sched = CohortQuizSchedule.objects.filter(cohort=cohort, quiz=quiz).first()
+            schedules_by_cohort = self.context.get("quiz_schedules_by_cohort")
+            if schedules_by_cohort is not None:
+                sched = schedules_by_cohort.get(cohort.id)
+            else:
+                from apps.lms.models import CohortQuizSchedule
+                sched = CohortQuizSchedule.objects.filter(cohort=cohort, quiz=quiz).first()
 
         # Immediate release takes precedence when explicitly configured
         if (quiz and getattr(quiz, "release_grades_immediately", False)) or (
@@ -506,7 +559,9 @@ class QuizSubmissionSerializer(serializers.ModelSerializer):
         and correctness for staff/tutors to review submitted contents.
         """
         student_answers = obj.student_answers or {}
-        items = obj.quiz.items.all().order_by("sort_order")
+        items = self.context.get("quiz_items_cache")
+        if items is None:
+            items = obj.quiz.items.all().order_by("sort_order")
         flagged_list = [str(x) for x in (getattr(obj, "flagged_questions", None) or [])]
         breakdown = []
         for it in items:

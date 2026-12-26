@@ -111,6 +111,44 @@ DEFAULT_TEMPLATES: Dict[Tuple[str, str, str], Dict[str, str]] = {
         "title": "Live Class Starting Soon",
         "body": "[Sifo Drive] Your live class starts in 15 minutes! Join here: {meet_link}",
     },
+    (NotificationType.SERVICE_BOOKED, "rw", NotificationChannel.SMS): {
+        "title": "Ubusabe bwa Serivisi Bwakiriwe",
+        "body": "[Sifo Drive] Muraho {name}, ubusabe bwawe kuri {service_name} bwakiriwe neza. Nimero yo gukurikirana: {reference}. Turakumenyesha vuba.",
+    },
+    (NotificationType.SERVICE_BOOKED, "en", NotificationChannel.SMS): {
+        "title": "Service Booking Received",
+        "body": "[Sifo Drive] Hello {name}, your request for {service_name} has been received. Ref: {reference}. We will update you shortly.",
+    },
+    (NotificationType.AGENT_APPLICATION_RECEIVED, "rw", NotificationChannel.SMS): {
+        "title": "Ubusabe bwa Agent Bwakiriwe",
+        "body": "[Sifo Drive] Muraho {name}, ubusabe bwawe bwo kuba Sifo Agent bwakiriwe neza. Nimero: {reference}. Ubuyobozi burabusuzuma bukumenyeshe.",
+    },
+    (NotificationType.AGENT_APPLICATION_RECEIVED, "en", NotificationChannel.SMS): {
+        "title": "Agent Application Received",
+        "body": "[Sifo Drive] Hello {name}, your Sifo Agent application has been received. Ref: {reference}. Our team will review and contact you.",
+    },
+    (NotificationType.INSTITUTION_REGISTRATION_RECEIVED, "rw", NotificationChannel.SMS): {
+        "title": "Kwiyandikisha kw'Ikigo Byakiriwe",
+        "body": "[Sifo Drive] Muraho {contact_person}, kwiyandikisha kwa {institution_name} muri Sifo Drive byakiriwe neza. Nimero: {reference}. Turakuvugisha vuba.",
+    },
+    (NotificationType.INSTITUTION_REGISTRATION_RECEIVED, "en", NotificationChannel.SMS): {
+        "title": "Institution Registration Received",
+        "body": "[Sifo Drive] Hello {contact_person}, registration for {institution_name} on Sifo Drive has been received. Ref: {reference}. Our team will contact you shortly.",
+    },
+}
+
+TEMPLATE_DESCRIPTIONS: Dict[str, str] = {
+    NotificationType.SERVICE_BOOKED: "Sent automatically after a user submits a service booking request. Variables: {name}, {service_name}, {reference}",
+    NotificationType.AGENT_APPLICATION_RECEIVED: "Sent automatically after a user submits the Become an Agent form. Variables: {name}, {reference}, {business_name}, {district}",
+    NotificationType.INSTITUTION_REGISTRATION_RECEIVED: "Sent automatically after a school or institution registers. Variables: {contact_person}, {institution_name}, {reference}",
+    NotificationType.OTP: "Sent for OTP verification codes. Variables: {purpose_label}, {otp_code}, {expiry_minutes}",
+    NotificationType.PAYMENT_SUCCESS: "Sent after successful tuition or exam payment. Variables: {amount_rwf}, {transaction_ref}",
+    NotificationType.PAYMENT_FAILED: "Sent when a payment fails. Variables: {amount_rwf}",
+    NotificationType.BOOKING_QUEUED: "Sent when an Irembo booking enters the queue. Variables: {application_number}",
+    NotificationType.BOOKING_CONFIRMED: "Sent when an Irembo exam slot is confirmed. Variables: {test_date}, {test_center}, {irembo_ref}",
+    NotificationType.BOOKING_SLOTS_EXHAUSTED: "Sent when requested Irembo slots are currently full.",
+    NotificationType.BOOKING_REMINDER: "Sent as a reminder before the physical driving exam. Variables: {test_date}, {test_center}",
+    NotificationType.LIVE_CLASS_REMINDER: "Sent 15 minutes before a scheduled live class. Variables: {meet_link}",
 }
 
 
@@ -184,3 +222,58 @@ class TemplateService:
         generic_title = ctx.get("title", f"Sifo Drive: {notification_type.replace('_', ' ').title()}")
         generic_body = ctx.get("body", f"[Sifo Drive Notification - {notification_type}]")
         return generic_title, generic_body
+
+    @classmethod
+    def is_event_sms_enabled(cls, notification_type: str, language: str = "rw") -> bool:
+        """
+        Determine whether automated SMS dispatch is enabled for `notification_type`.
+        - If a DB template exists for (notification_type, SMS, language), its `is_active` controls dispatch.
+        - Else if any DB template exists for (notification_type, SMS), dispatch is enabled iff at least one is active.
+        - If no DB template has been configured yet for this event, defaults to True (uses built-in defaults).
+        """
+        lang = language if language in ("rw", "en", "fr") else "rw"
+        qs = NotificationTemplate.objects.filter(
+            notification_type=notification_type,
+            channel=NotificationChannel.SMS,
+            is_deleted=False,
+        )
+        if not qs.exists():
+            return True
+        lang_tpl = qs.filter(language=lang).first()
+        if lang_tpl is not None:
+            return bool(lang_tpl.is_active)
+        return qs.filter(is_active=True).exists()
+
+    @classmethod
+    def seed_default_templates(cls) -> Dict[str, int]:
+        """
+        Idempotently create DB NotificationTemplate rows for all built-in SMS defaults.
+        Never overwrites existing admin-edited templates.
+        """
+        created_count = 0
+        existing_count = 0
+        for (notif_type, lang, channel), payload in DEFAULT_TEMPLATES.items():
+            if channel != NotificationChannel.SMS:
+                continue
+            code = f"{notif_type}_{lang.upper()}"
+            _, created = NotificationTemplate.objects.get_or_create(
+                template_code=code,
+                defaults={
+                    "notification_type": notif_type,
+                    "channel": channel,
+                    "language": lang,
+                    "title_template": payload.get("title", ""),
+                    "body_template": payload.get("body", ""),
+                    "is_active": True,
+                    "description": TEMPLATE_DESCRIPTIONS.get(notif_type, ""),
+                },
+            )
+            if created:
+                created_count += 1
+            else:
+                existing_count += 1
+        return {
+            "created": created_count,
+            "existing": existing_count,
+            "total": created_count + existing_count,
+        }

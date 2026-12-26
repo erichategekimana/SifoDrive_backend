@@ -558,6 +558,7 @@ class ExamEngineService:
         if clean_opt not in ("A", "B", "C", "D"):
             raise ValueError("Invalid answer option. Must be A, B, C, or D.")
 
+        expired = False
         with transaction.atomic():
             session = ExamSession.objects.select_for_update().filter(id=session_id).first()
             if not session:
@@ -569,17 +570,20 @@ class ExamEngineService:
             if session.expires_at and now > session.expires_at:
                 session.status = ExamSessionStatus.EXPIRED
                 session.save(update_fields=["status", "updated_at"])
-                raise ValueError("Exam session time limit (20 min) has expired.")
+                expired = True
+            else:
+                target = SessionQuestion.objects.filter(session=session, sequence_number=sequence_number).first()
+                if not target:
+                    raise ValueError(f"Question #{sequence_number} not found in this exam session.")
 
-            target = SessionQuestion.objects.filter(session=session, sequence_number=sequence_number).first()
-            if not target:
-                raise ValueError(f"Question #{sequence_number} not found in this exam session.")
+                correct_opt = ((target.frozen_data or {}).get("correct_option") or "").strip().upper()
+                target.selected_option = clean_opt
+                target.answered_at = now
+                target.is_correct = clean_opt == correct_opt
+                target.save(update_fields=["selected_option", "answered_at", "is_correct", "updated_at"])
 
-            correct_opt = ((target.frozen_data or {}).get("correct_option") or "").strip().upper()
-            target.selected_option = clean_opt
-            target.answered_at = now
-            target.is_correct = clean_opt == correct_opt
-            target.save(update_fields=["selected_option", "answered_at", "is_correct", "updated_at"])
+        if expired:
+            raise ValueError("Exam session time limit (20 min) has expired.")
 
         return {
             "sequence_number": target.sequence_number,
@@ -622,7 +626,10 @@ class ExamEngineService:
             session.submitted_at = min(now, session.expires_at) if session.expires_at else now
 
             if session.requires_review:
-                threshold = getattr(settings, "EXAM_MAX_VIOLATIONS_BEFORE_FLAG", 3)
+                threshold = getattr(settings, "COMPLIANCE", {}).get(
+                    "EXAM_MAX_VIOLATIONS_BEFORE_FLAG",
+                    getattr(settings, "EXAM_MAX_VIOLATIONS_BEFORE_FLAG", 3),
+                )
                 session.status = (
                     ExamSessionStatus.FLAGGED if session.violation_count >= threshold
                     else ExamSessionStatus.BOARD_REVIEW
@@ -736,8 +743,12 @@ class ExamEngineService:
             if image_file:
                 event.snapshot_image.save(image_file.name, image_file, save=False)
             if proctored and media_file and (event_type in ProctoringEvent.EVIDENCE_TYPES or is_violation):
-                if getattr(media_file, "size", 0) <= 25 * 1024 * 1024:
-                    event.media_file.save(getattr(media_file, "name", "clip.webm"), media_file, save=False)
+                from apps.core.validators import validate_proctoring_media_upload
+                try:
+                    safe_media = validate_proctoring_media_upload(media_file, max_size_mb=25)
+                    event.media_file.save(safe_media.name, safe_media, save=False)
+                except Exception:
+                    pass
             event.save()
 
             updates: Dict[str, Any] = {"last_heartbeat_at": now}
@@ -763,7 +774,10 @@ class ExamEngineService:
             "created_at": _iso(event.created_at),
             "violation_count": session.violation_count,
             "integrity_score": session.integrity_score,
-            "max_violations": getattr(settings, "EXAM_MAX_VIOLATIONS_BEFORE_FLAG", 3),
+            "max_violations": getattr(settings, "COMPLIANCE", {}).get(
+                "EXAM_MAX_VIOLATIONS_BEFORE_FLAG",
+                getattr(settings, "EXAM_MAX_VIOLATIONS_BEFORE_FLAG", 3),
+            ),
         }
 
     @classmethod
@@ -873,12 +887,25 @@ class ExamEngineService:
 
         elig = StudentService.check_exam_eligibility(student)
         now = timezone.now()
-        results = []
-        for exam in ExamService.list_exams(exam_type="STUDENT", status="PUBLISHED"):
-            cohort_id = exam.get("cohort_id")
-            if cohort_id and str(cohort_id) not in enrolled:
-                continue
+        matching_exams = [
+            exam
+            for exam in ExamService.list_exams(exam_type="STUDENT", status="PUBLISHED")
+            if not exam.get("cohort_id") or str(exam.get("cohort_id")) in enrolled
+        ]
+        if not matching_exams:
+            return []
 
+        exam_ids = [exam["id"] for exam in matching_exams]
+        latest_attempt_by_exam: Dict[str, Any] = {}
+        for sess in (
+            ExamSession.objects.filter(student_id=student.id, exam_id__in=exam_ids)
+            .only("id", "exam_id", "status", "expires_at", "score", "passed", "created_at")
+            .order_by("created_at")
+        ):
+            latest_attempt_by_exam[str(sess.exam_id)] = sess
+
+        results = []
+        for exam in matching_exams:
             def _parse(v):
                 try:
                     return datetime.fromisoformat(v.replace("Z", "+00:00")) if v else None
@@ -892,23 +919,21 @@ class ExamEngineService:
             is_closed = bool(close_dt and now > close_dt)
             is_open = not is_upcoming and not is_closed
 
-            attempt = cls.get_student_attempt_for_exam(str(student.id), str(exam["id"]))
+            attempt = latest_attempt_by_exam.get(str(exam["id"]))
             is_expired = False
-            if attempt and attempt["status"] == ExamSessionStatus.ACTIVE:
-                exp = _parse(attempt.get("expires_at"))
-                if exp and now > exp:
+            if attempt and attempt.status == ExamSessionStatus.ACTIVE:
+                if attempt.expires_at and now > attempt.expires_at:
                     is_expired = True
 
-            published = bool(attempt and attempt["status"] == ExamSessionStatus.PUBLISHED)
+            published = bool(attempt and attempt.status == ExamSessionStatus.PUBLISHED)
             remaining = 0
-            if attempt and attempt["status"] == ExamSessionStatus.ACTIVE and not is_expired:
-                exp = _parse(attempt.get("expires_at"))
-                remaining = max(0, int((exp - now).total_seconds())) if exp else 0
+            if attempt and attempt.status == ExamSessionStatus.ACTIVE and not is_expired:
+                remaining = max(0, int((attempt.expires_at - now).total_seconds())) if attempt.expires_at else 0
 
             effective_status = (
                 "EXPIRED"
                 if is_expired
-                else (attempt["status"] if attempt else "NOT_STARTED")
+                else (attempt.status if attempt else "NOT_STARTED")
             )
             item = dict(exam)
             item["window_status"] = "UPCOMING" if is_upcoming else ("CLOSED" if is_closed else "OPEN")
@@ -916,14 +941,14 @@ class ExamEngineService:
             item["can_start"] = (
                 is_open
                 and bool(elig.get("eligible"))
-                and (not attempt or (attempt["status"] == ExamSessionStatus.ACTIVE and not is_expired))
+                and (not attempt or (attempt.status == ExamSessionStatus.ACTIVE and not is_expired))
             )
             item["attempt"] = {
                 "has_attempt": bool(attempt),
-                "attempt_id": attempt["id"] if attempt else None,
+                "attempt_id": str(attempt.id) if attempt else None,
                 "status": effective_status,
-                "score": attempt["score"] if published else None,
-                "passed": attempt["passed"] if published else None,
+                "score": attempt.score if published else None,
+                "passed": attempt.passed if published else None,
                 "total_questions": 20,
                 "passing_score": cls.PASSING_SCORE,
                 "time_remaining_seconds": remaining,

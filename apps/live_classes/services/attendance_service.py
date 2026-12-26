@@ -121,81 +121,60 @@ class AttendanceService:
         return updated_count
 
     @classmethod
-    def get_attendance_rate(cls, student: User) -> float:
-        """
-        Return live class attendance rate as a float between 0.0 and 1.0.
-        Used by the Examination Eligibility Engine to enforce the 75% requirement.
-
-        Eligibility logic:
-          - If student has no absence and no late records in roll call attendance, return 1.0 (100%).
-          - If recorded attendance sessions exist for the student, compute rate based on present, late, and absent.
-          - If total mandatory classes is 0, return 1.0 (student is not penalized before classes begin).
-        """
-        attendances = ClassAttendance.objects.filter(student=student)
-        absent_count = attendances.filter(status=AttendanceStatus.ABSENT).count()
-        late_count = attendances.filter(status=AttendanceStatus.LATE).count()
-        present_count = attendances.filter(
-            status__in=[AttendanceStatus.PRESENT, AttendanceStatus.EXCUSED]
-        ).count()
-
-        # If student has no absence and no late, they have 100% attendance
+    def _compute_rate_from_counts(cls, present_count: int, excused_count: int, late_count: int, absent_count: int) -> float:
+        """Compute attendance rate from pre-aggregated counts."""
         if absent_count == 0 and late_count == 0:
             return 1.0
-
-        total_marked = present_count + late_count + absent_count
+        total_marked = present_count + excused_count + late_count + absent_count
         if total_marked > 0:
-            attended_weight = present_count + (late_count * 0.8)
+            attended_weight = (present_count + excused_count) + (late_count * 0.8)
             rate = round(attended_weight / total_marked, 4)
             return min(max(rate, 0.0), 1.0)
+        return 1.0
 
-        enrolled_cohort_ids = list(
-            student.enrolled_cohorts.filter(is_active=True).values_list("id", flat=True)
+    @classmethod
+    def get_attendance_rate(cls, student: User) -> float:
+        """
+        Return live class attendance rate as a float between 0.0 and 1.0 in 1 SQL aggregate query.
+        Used by the Examination Eligibility Engine to enforce the 75% requirement.
+        """
+        from django.db.models import Count
+
+        stats = ClassAttendance.objects.filter(student=student).aggregate(
+            present=Count("id", filter=Q(status=AttendanceStatus.PRESENT)),
+            excused=Count("id", filter=Q(status=AttendanceStatus.EXCUSED)),
+            late=Count("id", filter=Q(status=AttendanceStatus.LATE)),
+            absent=Count("id", filter=Q(status=AttendanceStatus.ABSENT)),
         )
-
-        class_filter = Q(status__in=[LiveClassStatus.COMPLETED, LiveClassStatus.IN_PROGRESS])
-
-        if enrolled_cohort_ids:
-            class_filter &= Q(cohort_id__in=enrolled_cohort_ids) | Q(cohort__isnull=True, is_published=True)
-        else:
-            class_filter &= Q(is_published=True)
-
-        total_classes = LiveClass.objects.filter(class_filter).count()
-
-        if total_classes == 0:
-            return 1.0
-
-        attended_count = ClassAttendance.objects.filter(
-            student=student,
-            live_class__in=LiveClass.objects.filter(class_filter),
-            status__in=[
-                AttendanceStatus.PRESENT,
-                AttendanceStatus.LATE,
-                AttendanceStatus.EXCUSED,
-            ],
-        ).count()
-
-        rate = round(attended_count / total_classes, 4)
-        return min(rate, 1.0)
+        return cls._compute_rate_from_counts(
+            stats["present"] or 0,
+            stats["excused"] or 0,
+            stats["late"] or 0,
+            stats["absent"] or 0,
+        )
 
     @classmethod
     def get_student_attendance_summary(cls, student: User, for_student_view: bool = False) -> Dict[str, Any]:
         """
-        Return comprehensive attendance report for student dashboard & exam gate verification.
-        - EXCUSED weighs the same as PRESENT towards attendance rate and exam eligibility.
-        - On student dashboard: only 3 statuses are displayed (present, late, absent),
-          with EXCUSED weighted and counted as PRESENT.
-        - For tutors/admins: full breakdown including excused.
+        Return comprehensive attendance report for student dashboard & exam gate verification
+        using a single aggregate query instead of 7 separate COUNT queries.
         """
-        attendances = ClassAttendance.objects.filter(student=student)
-        raw_present_count = attendances.filter(status=AttendanceStatus.PRESENT).count()
-        late_count = attendances.filter(status=AttendanceStatus.LATE).count()
-        absent_count = attendances.filter(status=AttendanceStatus.ABSENT).count()
-        excused_count = attendances.filter(status=AttendanceStatus.EXCUSED).count()
+        from django.db.models import Count
+
+        stats = ClassAttendance.objects.filter(student=student).aggregate(
+            present=Count("id", filter=Q(status=AttendanceStatus.PRESENT)),
+            excused=Count("id", filter=Q(status=AttendanceStatus.EXCUSED)),
+            late=Count("id", filter=Q(status=AttendanceStatus.LATE)),
+            absent=Count("id", filter=Q(status=AttendanceStatus.ABSENT)),
+        )
+        raw_present_count = stats["present"] or 0
+        excused_count = stats["excused"] or 0
+        late_count = stats["late"] or 0
+        absent_count = stats["absent"] or 0
 
         total_attended = raw_present_count + excused_count + late_count
 
-        rate = cls.get_attendance_rate(student)
-        # Verify 100% if no absence and no late
+        rate = cls._compute_rate_from_counts(raw_present_count, excused_count, late_count, absent_count)
         if absent_count == 0 and late_count == 0:
             rate = 1.0
             percentage = 100.0

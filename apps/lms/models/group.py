@@ -48,6 +48,9 @@ class CourseGroup(BaseModel):
         verbose_name = _("Course Group")
         verbose_name_plural = _("Course Groups")
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["course", "-created_at"], name="lms_cgrp_course_crt_idx"),
+        ]
 
     def __str__(self) -> str:
         return f"{self.name} ({self.course.title})"
@@ -76,6 +79,9 @@ class CourseGroupMessage(BaseModel):
         verbose_name = _("Course Group Message")
         verbose_name_plural = _("Course Group Messages")
         ordering = ["created_at"]
+        indexes = [
+            models.Index(fields=["group", "created_at"], name="lms_cmsg_grp_crt_idx"),
+        ]
 
     def __str__(self) -> str:
         return f"Message by {self.sender} in {self.group.name}"

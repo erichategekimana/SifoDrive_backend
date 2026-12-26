@@ -58,6 +58,19 @@ def _is_admin(user) -> bool:
     )
 
 
+def _assert_tutor_can_edit_course(user, course_id) -> None:
+    """Admins can edit any course; tutors can only edit courses actively assigned to them."""
+    if _is_admin(user):
+        return
+    if not _is_content_staff(user):
+        raise PermissionDenied("Only tutors and administrators can edit course content.")
+    from apps.lms.models import TutorCourseAssignment
+    if not TutorCourseAssignment.objects.filter(
+        tutor=user, course_id=course_id, is_active=True
+    ).exists():
+        raise PermissionDenied("You are not assigned to edit this course.")
+
+
 # ===========================================================================
 # MODULE VIEWS
 # ===========================================================================
@@ -69,13 +82,17 @@ class ModuleListView(SuccessResponseMixin, generics.ListAPIView):
     ordering           = ["sort_order"]
 
     def get_queryset(self):
+        from django.db.models import Count, Q
         try:
             course = Course.objects.get(pk=self.kwargs["course_id"])
         except Course.DoesNotExist:
             raise NotFound("Course not found.")
         if not course.is_published and not _is_content_staff(self.request.user):
             raise NotFound("Course not found.")
-        return ContentGateService.get_visible_modules(course, self.request.user)
+        return (
+            ContentGateService.get_visible_modules(course, self.request.user)
+            .annotate(_lesson_count=Count("lessons", filter=Q(lessons__is_deleted=False), distinct=True))
+        )
 
 
 class ModuleCreateView(SuccessResponseMixin, generics.CreateAPIView):
@@ -88,6 +105,9 @@ class ModuleCreateView(SuccessResponseMixin, generics.CreateAPIView):
             raise PermissionDenied("Only tutors and administrators can create modules.")
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        course = serializer.validated_data.get("course")
+        if course:
+            _assert_tutor_can_edit_course(request.user, course.id)
         module = serializer.save()
         return self.created_response(
             data=ModuleDetailSerializer(module).data,
@@ -109,6 +129,9 @@ class ModuleDetailView(SuccessResponseMixin, generics.RetrieveAPIView):
             raise NotFound("Module not found.")
         user = self.request.user
         if user.is_authenticated and user.role == UserRole.STUDENT:
+            from apps.payments.services.payment_service import PaymentService
+            if not PaymentService.has_active_tuition(user):
+                raise NotFound("Module not found.")
             from apps.lms.models import CohortModuleRelease
             cohort_ids = list(user.enrolled_cohorts.filter(is_active=True).values_list("id", flat=True))
             if not cohort_ids:
@@ -140,6 +163,7 @@ class ModuleUpdateView(SuccessResponseMixin, generics.UpdateAPIView):
         if not _is_content_staff(request.user):
             raise PermissionDenied("Only tutors and administrators can edit modules.")
         instance = self.get_object()
+        _assert_tutor_can_edit_course(request.user, instance.course_id)
         serializer = self.get_serializer(instance, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
         serializer.save()
@@ -210,13 +234,24 @@ class LessonListView(SuccessResponseMixin, generics.ListAPIView):
     ordering           = ["sort_order"]
 
     def get_queryset(self):
+        from django.db.models import Count, Prefetch, Q
+        from apps.lms.models import LessonContent
         try:
             module = Module.objects.select_related("course").get(pk=self.kwargs["module_id"])
         except Module.DoesNotExist:
             raise NotFound("Module not found.")
         if not module.is_published and not _is_content_staff(self.request.user):
             raise NotFound("Module not found.")
-        return ContentGateService.get_visible_lessons(module, self.request.user)
+        return (
+            ContentGateService.get_visible_lessons(module, self.request.user)
+            .annotate(
+                _question_count=Count("lesson_questions", filter=Q(lesson_questions__question__is_active=True), distinct=True),
+                _content_count=Count("contents", distinct=True),
+            )
+            .prefetch_related(
+                Prefetch("contents", queryset=LessonContent.objects.only("id", "lesson_id", "content_type"))
+            )
+        )
 
 
 class LessonCreateView(SuccessResponseMixin, generics.CreateAPIView):
@@ -229,6 +264,9 @@ class LessonCreateView(SuccessResponseMixin, generics.CreateAPIView):
             raise PermissionDenied("Only tutors and administrators can create lessons.")
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        module = serializer.validated_data.get("module")
+        if module:
+            _assert_tutor_can_edit_course(request.user, module.course_id)
         lesson = serializer.save()
         return self.created_response(
             data=LessonDetailSerializer(lesson).data,
@@ -267,6 +305,7 @@ class LessonUpdateView(SuccessResponseMixin, generics.UpdateAPIView):
         if not _is_content_staff(request.user):
             raise PermissionDenied("Only tutors and administrators can edit lessons.")
         instance = self.get_object()
+        _assert_tutor_can_edit_course(request.user, instance.module.course_id)
         serializer = self.get_serializer(instance, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
         serializer.save()
@@ -318,9 +357,10 @@ class LessonContentListCreateView(SuccessResponseMixin, generics.ListCreateAPIVi
             raise PermissionDenied("Only tutors and administrators can add lesson contents.")
         lesson_id = self.kwargs["lesson_id"]
         try:
-            lesson = Lesson.objects.get(pk=lesson_id)
+            lesson = Lesson.objects.select_related("module").get(pk=lesson_id)
         except Lesson.DoesNotExist:
             raise NotFound("Lesson not found.")
+        _assert_tutor_can_edit_course(request.user, lesson.module.course_id)
 
         data = request.data.copy() if hasattr(request.data, "copy") else dict(request.data)
         data["lesson"] = lesson.id
@@ -361,6 +401,7 @@ class LessonContentUpdateView(SuccessResponseMixin, generics.UpdateAPIView):
         if not _is_content_staff(request.user):
             raise PermissionDenied("Only tutors and administrators can edit lesson contents.")
         instance = self.get_object()
+        _assert_tutor_can_edit_course(request.user, instance.lesson.module.course_id)
         serializer = self.get_serializer(instance, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
         serializer.save()
@@ -378,7 +419,9 @@ class LessonContentDeleteView(SoftDeleteMixin, SuccessResponseMixin, generics.De
     def get_object(self):
         if not _is_content_staff(self.request.user):
             raise PermissionDenied("Only tutors and administrators can remove lesson contents.")
-        return super().get_object()
+        obj = super().get_object()
+        _assert_tutor_can_edit_course(self.request.user, obj.lesson.module.course_id)
+        return obj
 
 
 class LessonContentReorderView(SuccessResponseMixin, APIView):
@@ -392,9 +435,10 @@ class LessonContentReorderView(SuccessResponseMixin, APIView):
         if not _is_content_staff(request.user):
             raise PermissionDenied("Only tutors and administrators can reorder lesson contents.")
         try:
-            lesson = Lesson.objects.get(pk=lesson_id)
+            lesson = Lesson.objects.select_related("module").get(pk=lesson_id)
         except Lesson.DoesNotExist:
             raise NotFound("Lesson not found.")
+        _assert_tutor_can_edit_course(request.user, lesson.module.course_id)
 
         content_ids = request.data.get("content_ids", [])
         if not isinstance(content_ids, list):
@@ -425,10 +469,16 @@ class LessonQuestionListView(SuccessResponseMixin, generics.ListAPIView):
         user = self.request.user
         if user.role not in (
             UserRole.STUDENT, UserRole.TUTOR, UserRole.TRAINING_ADMIN, UserRole.SYSTEM_ADMIN
-        ):
+        ) and not user.is_superuser:
             raise PermissionDenied("Quiz questions require a student or staff account.")
+        try:
+            lesson = Lesson.objects.select_related("module__course").get(pk=self.kwargs["lesson_id"])
+        except Lesson.DoesNotExist:
+            raise NotFound("Lesson not found.")
+        if not ContentGateService.can_access_lesson(user, lesson):
+            raise PermissionDenied("You do not have access to this lesson's questions.")
         return LessonQuestion.objects.filter(
-            lesson_id=self.kwargs["lesson_id"],
+            lesson=lesson,
             question__is_active=True,
         ).select_related("question__road_sign").order_by("sort_order")
 
@@ -441,9 +491,10 @@ class LessonQuestionAddView(SuccessResponseMixin, APIView):
         if not _is_content_staff(request.user):
             raise PermissionDenied("Only tutors and administrators can manage quiz questions.")
         try:
-            lesson = Lesson.objects.get(pk=lesson_id, lesson_type="QUIZ")
+            lesson = Lesson.objects.select_related("module").get(pk=lesson_id, lesson_type="QUIZ")
         except Lesson.DoesNotExist:
             raise NotFound("Quiz lesson not found.")
+        _assert_tutor_can_edit_course(request.user, lesson.module.course_id)
         question_id = request.data.get("question_id")
         if not question_id:
             raise ValidationError({"question_id": "This field is required."})
@@ -459,7 +510,7 @@ class LessonQuestionAddView(SuccessResponseMixin, APIView):
         if not created:
             raise ValidationError("This question is already in the lesson.")
         return self.created_response(
-            data=LessonQuestionSerializer(lq).data,
+            data=LessonQuestionSerializer(lq, context={"request": request}).data,
             message="Question added to lesson.",
         )
 
@@ -472,9 +523,12 @@ class LessonQuestionRemoveView(SuccessResponseMixin, APIView):
         if not _is_content_staff(request.user):
             raise PermissionDenied("Only tutors and administrators can remove quiz questions.")
         try:
-            lq = LessonQuestion.objects.get(lesson_id=lesson_id, question_id=question_id)
+            lq = LessonQuestion.objects.select_related("lesson__module").get(
+                lesson_id=lesson_id, question_id=question_id
+            )
         except LessonQuestion.DoesNotExist:
             raise NotFound("Question not found in this lesson.")
+        _assert_tutor_can_edit_course(request.user, lq.lesson.module.course_id)
         lq.hard_delete()
         return self.no_content_response()
 

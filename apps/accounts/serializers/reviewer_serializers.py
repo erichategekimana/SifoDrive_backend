@@ -22,9 +22,12 @@ class ReviewerProfileSerializer(serializers.ModelSerializer):
         read_only_fields = [
             "id",
             "reviewer_code",
+            "inspector_badge_number",
+            "accreditation_authority",
             "total_reviews_completed",
             "total_certifications_approved",
             "total_violations_confirmed",
+            "is_active_reviewer",
             "created_at",
             "updated_at",
         ]

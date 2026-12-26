@@ -1,0 +1,35 @@
+# Secrets & environment files
+.env
+.env.*
+!.env.example
+
+# Git & IDE metadata
+.git
+.gitignore
+.vscode
+.idea
+
+# Python caches & virtualenvs
+.venv
+venv
+env
+__pycache__
+*.py[cod]
+*$py.class
+.pytest_cache
+.mypy_cache
+.coverage
+htmlcov
+
+# User uploads, local media & runtime artifacts
+media/
+staticfiles/
+data/
+logs/
+*.log
+*.sqlite3
+*.db
+
+# Tests & docs not needed in prod container
+tests/
+docs/

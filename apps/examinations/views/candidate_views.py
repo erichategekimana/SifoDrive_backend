@@ -277,6 +277,19 @@ def _is_session_authorized(request, session: Dict[str, Any]) -> bool:
     return False
 
 
+def _extract_candidate_token(request):
+    token = request.META.get("HTTP_X_CANDIDATE_TOKEN")
+    if not token:
+        auth_header = request.META.get("HTTP_AUTHORIZATION", "")
+        if auth_header.startswith("Bearer "):
+            token = auth_header[7:].strip()
+    if not token:
+        token = request.query_params.get("token") or request.query_params.get("access_token")
+    if not token and hasattr(request, "data") and isinstance(request.data, dict):
+        token = request.data.get("access_token") or request.data.get("token")
+    return token
+
+
 def _is_candidate_authorized(request, phone: str) -> bool:
     """
     Validates whether the incoming request is authorized to manage or spend credits for a candidate phone.
@@ -299,15 +312,7 @@ def _is_candidate_authorized(request, phone: str) -> bool:
         ):
             return True
 
-    token = request.META.get("HTTP_X_CANDIDATE_TOKEN")
-    if not token:
-        auth_header = request.META.get("HTTP_AUTHORIZATION", "")
-        if auth_header.startswith("Bearer "):
-            token = auth_header[7:].strip()
-    if not token:
-        token = request.query_params.get("token") or request.query_params.get("access_token")
-    if not token and hasattr(request, "data") and isinstance(request.data, dict):
-        token = request.data.get("access_token") or request.data.get("token")
+    token = _extract_candidate_token(request)
 
     if token and ExamCreditService.verify_candidate_access_token(token, clean_phone):
         return True
@@ -837,11 +842,18 @@ class PublicExamPackagesView(SuccessResponseMixin, APIView):
         is_published = ExamService.is_public_exam_published()
 
         include_all = request.query_params.get("include_all", "").lower() in ("true", "1")
+        is_agent_or_admin = bool(
+            request.user
+            and request.user.is_authenticated
+            and getattr(request.user, "role", None) in ("AGENT", "SYSTEM_ADMIN")
+        )
         if include_all:
             all_pkgs = ExamCreditService._load_packages_config()
             packages = list(all_pkgs.values())
         else:
             packages = ExamCreditService.list_packages()
+            if not is_agent_or_admin:
+                packages = [p for p in packages if str(p.get("key", "")).upper() != "ENTERPRISE"]
 
         return self.success_response(
             data={
@@ -866,6 +878,7 @@ class PublicExamPackagesView(SuccessResponseMixin, APIView):
 class PublicExamCreditsView(SuccessResponseMixin, APIView):
     """Retrieves practice exam credits for a guest user or phone number."""
     permission_classes = [AllowAny]
+    throttle_scope = "public_form"
 
     def get(self, request):
         phone = (request.query_params.get("phone_number") or "").strip()
@@ -879,33 +892,48 @@ class PublicExamCreditsView(SuccessResponseMixin, APIView):
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
 
-        clean_digits = "".join(ch for ch in phone if ch.isdigit())
-        if clean_digits.startswith("250") and len(clean_digits) == 12:
-            clean_digits = "0" + clean_digits[3:]
+        if "@" in phone:
+            lookup_id = phone.lower()
+        else:
+            clean_digits = "".join(ch for ch in phone if ch.isdigit())
+            if clean_digits.startswith("250") and len(clean_digits) == 12:
+                clean_digits = "0" + clean_digits[3:]
 
-        if len(clean_digits) != 10:
-            return self.error_response(
-                code="INVALID_PHONE_LENGTH",
-                message="Phone number must be exactly 10 digits.",
-                status_code=status.HTTP_400_BAD_REQUEST,
-            )
+            if len(clean_digits) != 10:
+                return self.error_response(
+                    code="INVALID_PHONE_LENGTH",
+                    message="Phone number must be exactly 10 digits.",
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                )
+            lookup_id = clean_digits
 
-        balance = dict(ExamCreditService.get_credit_balance(clean_digits))
-        is_auth = _is_candidate_authorized(request, clean_digits)
+        balance = dict(ExamCreditService.get_credit_balance(lookup_id))
+        is_auth = _is_candidate_authorized(request, lookup_id)
         if not is_auth:
             return self.success_response(
                 data={
-                    "identifier": clean_digits,
+                    "identifier": lookup_id,
                     "is_registered": bool(balance.get("is_registered")),
                     "full_name": None,
                     "candidate_name": None,
-                    "credits": balance.get("credits", 0),
+                    "credits": 0,
+                    "has_credits": bool(balance.get("credits", 0) > 0),
+                    "is_enterprise": bool(balance.get("is_enterprise")),
+                    "is_unlimited": bool(balance.get("is_unlimited")),
                     "is_authorized": False,
                 },
-                message="Balance lookup retrieved (OTP required for full access).",
+                message="OTP verification required to view credit balance and start exams.",
             )
 
+        token_payload = ExamCreditService.decode_candidate_access_token(_extract_candidate_token(request), lookup_id)
+        issued_by_agent = bool(token_payload and token_payload.get("by_agent"))
         balance["is_authorized"] = True
+        balance["issued_by_agent"] = issued_by_agent
+        balance["session_ttl_seconds"] = (
+            ExamCreditService.AGENT_CANDIDATE_ACCESS_MAX_AGE
+            if issued_by_agent
+            else ExamCreditService.CANDIDATE_ACCESS_MAX_AGE
+        )
 
         return self.success_response(
             data=balance,
@@ -968,6 +996,7 @@ class PublicExamHistoryView(SuccessResponseMixin, APIView):
 class PublicExamBuyView(SuccessResponseMixin, APIView):
     """Purchases practice exam credits via MoMo."""
     permission_classes = [AllowAny]
+    throttle_scope = "payment"
 
     def post(self, request):
         from apps.payments.services.momo_client import MTNMomoException
@@ -988,8 +1017,8 @@ class PublicExamBuyView(SuccessResponseMixin, APIView):
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
 
-        if data.get("full_name"):
-            ExamCreditService.record_candidate_identity(phone, data["full_name"])
+        # Do not overwrite candidate full_name before payment/OTP verification;
+        # full_name is persisted inside fulfill_successful_momo_payment once paid.
 
         try:
             result = ExamCreditService.initiate_momo_purchase(
@@ -999,6 +1028,7 @@ class PublicExamBuyView(SuccessResponseMixin, APIView):
                 exam_count=data.get("exam_count"),
                 full_name=data.get("full_name", ""),
                 user=user,
+                enterprise_duration=data.get("enterprise_duration"),
             )
             return self.success_response(
                 data=result,
@@ -1063,23 +1093,28 @@ class PublicExamStartView(SuccessResponseMixin, APIView):
                 status_code=status.HTTP_401_UNAUTHORIZED,
             )
 
-        # Attempt to consume 1 credit
-        consumed = ExamCreditService.consume_credit(phone)
-        if not consumed:
-            # If guest user has an account, check by user ID as well
-            if user:
-                consumed = ExamCreditService.consume_credit(str(user.id))
+        from apps.examinations.models.enterprise_membership import EnterpriseExamMembership
+        ent_membership = EnterpriseExamMembership.get_active_for_identifier(phone)
+        if ent_membership:
+            cand_name = ent_membership.enterprise.institution_name
+        else:
+            # Attempt to consume 1 credit
+            consumed = ExamCreditService.consume_credit(phone)
+            if not consumed:
+                # If guest user has an account, check by user ID as well
+                if user:
+                    consumed = ExamCreditService.consume_credit(str(user.id))
 
-        if not consumed:
-            return self.error_response(
-                code="INSUFFICIENT_CREDITS",
-                message="You have no remaining exam credits. Please purchase an exam package with MoMo.",
-                status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            )
+            if not consumed:
+                return self.error_response(
+                    code="INSUFFICIENT_CREDITS",
+                    message="You have no remaining exam credits. Please purchase an exam package with MoMo.",
+                    status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                )
+            cand_name = ExamCreditService.get_candidate_name(phone)
 
         track = "GUEST" if user else "PUBLIC"
         student_obj = user or phone
-        cand_name = ExamCreditService.get_candidate_name(phone)
         session = ExamEngineService.start_exam_session(
             student=student_obj,
             exam_id=None,
@@ -1105,6 +1140,7 @@ class PublicExamOTPRequestView(SuccessResponseMixin, APIView):
     The code is strictly valid for 5 minutes (300 seconds).
     """
     permission_classes = [AllowAny]
+    throttle_scope = "otp"
 
     def post(self, request):
         phone = (request.data.get("phone_number") or "").strip()
@@ -1117,7 +1153,33 @@ class PublicExamOTPRequestView(SuccessResponseMixin, APIView):
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
 
-        normalized_phone = normalize_phone_number(phone, "RW") or phone.replace(" ", "").replace("-", "")
+        if "@" in phone:
+            from apps.accounts.models.enterprise import EnterpriseRegistration
+            ent_reg = EnterpriseRegistration.find_by_identifier(phone)
+            if not ent_reg:
+                return self.error_response(
+                    code="ENTERPRISE_NOT_REGISTERED",
+                    message="No approved institution found for this email. Please complete 'Register Your Institution or School' first.",
+                    status_code=status.HTTP_404_NOT_FOUND,
+                )
+            normalized_phone = normalize_phone_number(ent_reg.phone_number, "RW") or ent_reg.phone_number
+        else:
+            normalized_phone = normalize_phone_number(phone, "RW") or phone.replace(" ", "").replace("-", "")
+
+        # Per-phone hourly OTP rate limit (prevents SMS bombing across rotating IPs)
+        otp_limit = getattr(settings, "COMPLIANCE", {}).get("OTP_ATTEMPT_LIMIT", 5)
+        one_hour_ago = timezone.now() - timedelta(hours=1)
+        recent_count = OTPVerification.objects.filter(
+            phone_number=normalized_phone,
+            purpose="PUBLIC_EXAM_PURCHASE",
+            created_at__gte=one_hour_ago,
+        ).count()
+        if recent_count >= otp_limit:
+            return self.error_response(
+                code="OTP_RATE_LIMITED",
+                message="Too many verification codes requested for this number. Please try again later.",
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
 
         # Invalidate any pending OTPs for this phone number and purpose
         OTPVerification.objects.filter(
@@ -1132,7 +1194,11 @@ class PublicExamOTPRequestView(SuccessResponseMixin, APIView):
 
         OTPVerification.objects.create(
             phone_number=normalized_phone,
-            otp_hash=OTPVerification.hash_otp(raw_otp),
+            otp_hash=OTPVerification.hash_otp(
+                raw_otp,
+                phone_number=normalized_phone,
+                purpose="PUBLIC_EXAM_PURCHASE",
+            ),
             purpose="PUBLIC_EXAM_PURCHASE",
             expires_at=expires_at,
         )
@@ -1141,9 +1207,6 @@ class PublicExamOTPRequestView(SuccessResponseMixin, APIView):
             send_otp_sms_task.delay(normalized_phone, raw_otp, "PUBLIC_EXAM_PURCHASE")
         except Exception as exc:
             logger.error("Failed to queue OTP SMS: %s", exc)
-
-        if full_name:
-            ExamCreditService.record_candidate_identity(normalized_phone, full_name)
 
         response_data = {
             "phone_number": normalized_phone,
@@ -1164,10 +1227,12 @@ class PublicExamOTPVerifyView(SuccessResponseMixin, APIView):
     Ensures OTP is valid for 5 minutes and marks it as consumed upon success.
     """
     permission_classes = [AllowAny]
+    throttle_scope = "otp"
 
     def post(self, request):
         phone = (request.data.get("phone_number") or "").strip()
         code = (request.data.get("otp_code") or "").strip()
+        full_name = (request.data.get("full_name") or "").strip()
 
         if not phone or not code:
             return self.error_response(
@@ -1176,52 +1241,96 @@ class PublicExamOTPVerifyView(SuccessResponseMixin, APIView):
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
 
-        normalized_phone = normalize_phone_number(phone, "RW") or phone.replace(" ", "").replace("-", "")
+        if "@" in phone:
+            from apps.accounts.models.enterprise import EnterpriseRegistration
+            ent_reg = EnterpriseRegistration.find_by_identifier(phone)
+            if not ent_reg:
+                return self.error_response(
+                    code="ENTERPRISE_NOT_REGISTERED",
+                    message="No approved institution found for this email.",
+                    status_code=status.HTTP_404_NOT_FOUND,
+                )
+            normalized_phone = normalize_phone_number(ent_reg.phone_number, "RW") or ent_reg.phone_number
+            token_subject = phone.strip().lower()
+        else:
+            normalized_phone = normalize_phone_number(phone, "RW") or phone.replace(" ", "").replace("-", "")
+            token_subject = normalized_phone
 
-        try:
-            otp = OTPVerification.objects.filter(
+        from django.db import transaction as db_tx
+        with db_tx.atomic():
+            try:
+                otp = (
+                    OTPVerification.objects.select_for_update()
+                    .filter(
+                        phone_number=normalized_phone,
+                        purpose="PUBLIC_EXAM_PURCHASE",
+                        is_used=False,
+                    )
+                    .latest("created_at")
+                )
+            except OTPVerification.DoesNotExist:
+                return self.error_response(
+                    code="OTP_NOT_FOUND",
+                    message="No active verification code found for this phone number. Please request a new code.",
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if otp.attempt_count >= 5:
+                return self.error_response(
+                    code="OTP_TOO_MANY_ATTEMPTS",
+                    message="Too many incorrect attempts. Please request a new verification code.",
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                )
+
+            if otp.is_expired:
+                return self.error_response(
+                    code="OTP_EXPIRED",
+                    message="This verification code has expired (valid for 5 minutes). Please request a new code.",
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                )
+
+            submitted_hash = OTPVerification.hash_otp(
+                code,
                 phone_number=normalized_phone,
                 purpose="PUBLIC_EXAM_PURCHASE",
-                is_used=False,
-            ).latest("created_at")
-        except OTPVerification.DoesNotExist:
-            return self.error_response(
-                code="OTP_NOT_FOUND",
-                message="No active verification code found for this phone number. Please request a new code.",
-                status_code=status.HTTP_400_BAD_REQUEST,
             )
-
-        if otp.attempt_count >= 5:
-            return self.error_response(
-                code="OTP_TOO_MANY_ATTEMPTS",
-                message="Too many incorrect attempts. Please request a new verification code.",
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            legacy_hash = OTPVerification.legacy_hash_otp(code)
+            matched = _hmac.compare_digest(submitted_hash, otp.otp_hash) or _hmac.compare_digest(
+                legacy_hash, otp.otp_hash
             )
+            if not matched:
+                otp.increment_attempts()
+                remaining = 5 - otp.attempt_count
+                return self.error_response(
+                    code="OTP_INVALID",
+                    message=f"Incorrect verification code. {max(0, remaining)} attempt(s) remaining.",
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                )
 
-        if otp.is_expired:
-            return self.error_response(
-                code="OTP_EXPIRED",
-                message="This verification code has expired (valid for 5 minutes). Please request a new code.",
-                status_code=status.HTTP_400_BAD_REQUEST,
-            )
+            otp.mark_used()
 
-        submitted_hash = OTPVerification.hash_otp(code)
-        if not _hmac.compare_digest(submitted_hash, otp.otp_hash):
-            otp.increment_attempts()
-            remaining = 5 - otp.attempt_count
-            return self.error_response(
-                code="OTP_INVALID",
-                message=f"Incorrect verification code. {max(0, remaining)} attempt(s) remaining.",
-                status_code=status.HTTP_400_BAD_REQUEST,
-            )
-
-        otp.mark_used()
-        access_token = ExamCreditService.generate_candidate_access_token(normalized_phone)
+        if full_name and "@" not in phone:
+            ExamCreditService.record_candidate_identity(normalized_phone, full_name)
+        issued_by_agent = bool(
+            request.user
+            and request.user.is_authenticated
+            and getattr(request.user, "role", None) == "AGENT"
+        )
+        access_token = ExamCreditService.generate_candidate_access_token(
+            token_subject,
+            issued_by_agent=issued_by_agent,
+        )
 
         return self.success_response(
             data={
-                "phone_number": normalized_phone,
+                "phone_number": token_subject,
                 "access_token": access_token,
+                "issued_by_agent": issued_by_agent,
+                "session_ttl_seconds": (
+                    ExamCreditService.AGENT_CANDIDATE_ACCESS_MAX_AGE
+                    if issued_by_agent
+                    else ExamCreditService.CANDIDATE_ACCESS_MAX_AGE
+                ),
                 "verified": True,
             },
             message="Phone number verified successfully.",

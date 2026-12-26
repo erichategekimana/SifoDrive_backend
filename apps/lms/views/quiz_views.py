@@ -26,7 +26,7 @@ from apps.core.mixins import SuccessResponseMixin, SoftDeleteMixin
 from apps.core.pagination import LargeBatchPagination
 from apps.accounts.constants import UserRole
 from apps.live_classes.models import Cohort
-from apps.lms.models import Quiz, QuizQuestion, CohortQuizSchedule, QuizSubmission, QuizType
+from apps.lms.models import Quiz, QuizQuestion, QuizQuestionItem, CohortQuizSchedule, QuizSubmission, QuizType
 from apps.lms.serializers import (
     QuizDetailSerializer,
     QuizListSerializer,
@@ -69,10 +69,8 @@ class QuizQuestionListView(SuccessResponseMixin, generics.ListAPIView):
     ordering           = ["domain", "question_number"]
 
     def get_queryset(self):
-        if self.request.user.role not in (
-            UserRole.STUDENT, UserRole.TUTOR, UserRole.TRAINING_ADMIN, UserRole.SYSTEM_ADMIN
-        ):
-            raise PermissionDenied("Quiz questions are only accessible to students and staff.")
+        if not _is_content_staff(self.request.user):
+            raise PermissionDenied("The central question bank is restricted to instructors and administrators.")
         return QuizQuestion.objects.filter(is_active=True)
 
 
@@ -94,13 +92,17 @@ class QuizQuestionDetailView(SuccessResponseMixin, generics.RetrieveAPIView):
 
 
 class QuizQuestionCreateView(SuccessResponseMixin, generics.CreateAPIView):
-    """POST /lms/questions/ — Tutor+Admin only."""
+    """POST /lms/questions/ — System Admin (or Training Admin when question bank edit access is unlocked)."""
     permission_classes = [permissions.IsAuthenticated]
     serializer_class   = QuizQuestionWriteSerializer
 
     def create(self, request, *args, **kwargs):
-        if not _is_content_staff(request.user):
-            raise PermissionDenied("Only tutors and administrators can create questions.")
+        if not _is_admin(request.user):
+            raise PermissionDenied("Only administrators can add questions to the central question bank.")
+        if not (request.user.is_superuser or request.user.role == UserRole.SYSTEM_ADMIN):
+            from apps.examinations.models import QuestionBankConfig
+            if not QuestionBankConfig.get_active().edit_access_enabled:
+                raise PermissionDenied("Central question bank editing is currently locked by System Admin.")
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         question = serializer.save(created_by=request.user)
@@ -111,15 +113,19 @@ class QuizQuestionCreateView(SuccessResponseMixin, generics.CreateAPIView):
 
 
 class QuizQuestionUpdateView(SuccessResponseMixin, generics.UpdateAPIView):
-    """PATCH /lms/questions/<id>/ — Tutor+Admin only."""
+    """PATCH /lms/questions/<id>/ — System Admin (or Training Admin when unlocked)."""
     permission_classes = [permissions.IsAuthenticated]
     serializer_class   = QuizQuestionWriteSerializer
     queryset           = QuizQuestion.objects.all()
     http_method_names  = ["patch"]
 
     def update(self, request, *args, **kwargs):
-        if not _is_content_staff(request.user):
-            raise PermissionDenied("Only tutors and administrators can edit questions.")
+        if not _is_admin(request.user):
+            raise PermissionDenied("Only administrators can edit central question bank items.")
+        if not (request.user.is_superuser or request.user.role == UserRole.SYSTEM_ADMIN):
+            from apps.examinations.models import QuestionBankConfig
+            if not QuestionBankConfig.get_active().edit_access_enabled:
+                raise PermissionDenied("Central question bank editing is currently locked by System Admin.")
         instance = self.get_object()
         serializer = self.get_serializer(instance, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
@@ -145,10 +151,16 @@ class QuizListCreateView(SuccessResponseMixin, generics.ListCreateAPIView):
         return QuizWriteSerializer if self.request.method == "POST" else QuizListSerializer
 
     def get_queryset(self):
+        from django.db.models import Count, Sum
         user = self.request.user
-        qs = Quiz.objects.select_related(
-            "course", "module", "created_by"
-        ).prefetch_related("items").all()
+        qs = (
+            Quiz.objects.select_related("course", "module", "created_by")
+            .annotate(
+                _question_count=Count("items", distinct=True),
+                _calculated_total_points=Sum("items__points"),
+            )
+            .all()
+        )
 
         if not _is_admin(user):
             # Tutors, Students, and Guests cannot see drafts.
@@ -169,6 +181,35 @@ class QuizListCreateView(SuccessResponseMixin, generics.ListCreateAPIView):
 
         return qs
 
+    @staticmethod
+    def _preload_schedules_context(quiz_ids, user, request) -> dict:
+        """Batch-load CohortQuizSchedule rows and user cohort IDs once for QuizListSerializer."""
+        from collections import defaultdict
+        ctx = {"request": request}
+        if not quiz_ids:
+            ctx["cohort_schedules_by_quiz"] = {}
+            ctx["cohort_schedules_by_pair"] = {}
+            ctx["user_cohort_ids"] = set()
+            return ctx
+
+        user_cohort_ids = set()
+        if user and user.is_authenticated:
+            if user.role == UserRole.TUTOR:
+                user_cohort_ids = set(user.assigned_cohorts.filter(is_active=True).values_list("id", flat=True))
+            elif user.role in (UserRole.STUDENT, UserRole.GUEST):
+                user_cohort_ids = set(user.enrolled_cohorts.values_list("id", flat=True))
+
+        by_quiz = defaultdict(list)
+        by_pair = {}
+        for sched in CohortQuizSchedule.objects.filter(quiz_id__in=quiz_ids):
+            by_quiz[sched.quiz_id].append(sched)
+            by_pair[(sched.quiz_id, sched.cohort_id)] = sched
+
+        ctx["cohort_schedules_by_quiz"] = by_quiz
+        ctx["cohort_schedules_by_pair"] = by_pair
+        ctx["user_cohort_ids"] = user_cohort_ids
+        return ctx
+
     def list(self, request, *args, **kwargs):
         queryset = self.filter_queryset(self.get_queryset())
 
@@ -176,6 +217,10 @@ class QuizListCreateView(SuccessResponseMixin, generics.ListCreateAPIView):
         # A quiz being published by admins does not mean students get it; it is controlled by tutors per cohort.
         if request.user.is_authenticated and request.user.role in (UserRole.STUDENT, UserRole.GUEST):
             user = request.user
+            if user.role == UserRole.STUDENT:
+                from apps.payments.services.payment_service import PaymentService
+                if not PaymentService.has_active_tuition(user):
+                    return self.success_response(data=[])
             from django.db.models import Q
             from django.utils import timezone
             today = timezone.now().date()
@@ -196,8 +241,10 @@ class QuizListCreateView(SuccessResponseMixin, generics.ListCreateAPIView):
                     is_locked=False,
                 ).values_list("quiz_id", flat=True)
             )
+            if not unlocked_quiz_ids:
+                return self.success_response(data=[])
 
-            allowed_quizzes = [q for q in queryset if q.status != "DRAFT" and q.id in unlocked_quiz_ids]
+            allowed_quizzes = [q for q in queryset.filter(id__in=unlocked_quiz_ids) if q.status != "DRAFT"]
 
             status_filter = request.query_params.get("status")
             if status_filter:
@@ -214,16 +261,11 @@ class QuizListCreateView(SuccessResponseMixin, generics.ListCreateAPIView):
                 ):
                     my_submissions_by_quiz[sub.quiz_id] = sub
 
+            ctx = self._preload_schedules_context(quiz_ids, user, request)
+            ctx["unlocked_quiz_ids"] = unlocked_quiz_ids
+            ctx["my_submissions_by_quiz"] = my_submissions_by_quiz
             return self.success_response(
-                data=QuizListSerializer(
-                    allowed_quizzes,
-                    many=True,
-                    context={
-                        "request": request,
-                        "unlocked_quiz_ids": unlocked_quiz_ids,
-                        "my_submissions_by_quiz": my_submissions_by_quiz,
-                    },
-                ).data
+                data=QuizListSerializer(allowed_quizzes, many=True, context=ctx).data
             )
 
         # Tutors see all non-draft quizzes that admins published, so they can manage/lock/unlock for their cohorts
@@ -232,14 +274,15 @@ class QuizListCreateView(SuccessResponseMixin, generics.ListCreateAPIView):
             status_filter = request.query_params.get("status")
             if status_filter:
                 non_drafts = [q for q in non_drafts if q.status.lower() == status_filter.lower()]
-            return self.success_response(data=QuizListSerializer(non_drafts, many=True, context={"request": request}).data)
+            ctx = self._preload_schedules_context([q.id for q in non_drafts], request.user, request)
+            return self.success_response(data=QuizListSerializer(non_drafts, many=True, context=ctx).data)
 
+        items = list(queryset)
         status_filter = request.query_params.get("status")
         if status_filter:
-            filtered = [q for q in queryset if q.status.lower() == status_filter.lower()]
-            return self.success_response(data=QuizListSerializer(filtered, many=True, context={"request": request}).data)
-
-        return self.success_response(data=self.get_serializer(queryset, many=True, context={"request": request}).data)
+            items = [q for q in items if q.status.lower() == status_filter.lower()]
+        ctx = self._preload_schedules_context([q.id for q in items], request.user, request)
+        return self.success_response(data=QuizListSerializer(items, many=True, context=ctx).data)
 
     def perform_create(self, serializer):
         serializer.save(created_by=self.request.user)
@@ -276,7 +319,18 @@ class QuizDetailUpdateDeleteView(SoftDeleteMixin, SuccessResponseMixin, generics
             if not _is_admin(user):
                 if not quiz.is_published or quiz.status == "DRAFT":
                     raise NotFound("Quiz not found.")
-                if user.is_authenticated and user.role in (UserRole.STUDENT, UserRole.GUEST):
+                if user.role == UserRole.TUTOR:
+                    from apps.lms.models import TutorCourseAssignment
+                    if quiz.course_id and not TutorCourseAssignment.objects.filter(
+                        tutor=user, course_id=quiz.course_id, is_active=True
+                    ).exists():
+                        raise PermissionDenied("You are not assigned to this course.")
+                else:
+                    if user.role != UserRole.STUDENT:
+                        raise PermissionDenied("Only enrolled students and course staff can access quizzes.")
+                    from apps.payments.services.payment_service import PaymentService
+                    if not PaymentService.has_active_tuition(user):
+                        raise PermissionDenied("Please complete tuition payment to access quizzes.")
                     enrolled_cohorts = user.enrolled_cohorts.filter(is_active=True)
                     if not enrolled_cohorts.exists():
                         enrolled_cohorts = user.enrolled_cohorts.all()
@@ -465,7 +519,9 @@ class QuizSubmitView(SuccessResponseMixin, APIView):
             raise NotFound("Quiz not found.")
 
         user = request.user
-        if not _is_admin(user) and user.role in (UserRole.STUDENT, UserRole.GUEST):
+        if not _is_admin(user):
+            if user.role != UserRole.STUDENT:
+                raise PermissionDenied("Only enrolled students can submit course quizzes.")
             if not quiz.is_published:
                 raise PermissionDenied("This quiz is not published.")
             from django.db.models import Q
@@ -475,32 +531,34 @@ class QuizSubmitView(SuccessResponseMixin, APIView):
             effective_open = quiz.open_date
             effective_close = quiz.closing_date
 
-            if user.role == UserRole.STUDENT:
-                started_cohorts = user.enrolled_cohorts.filter(is_active=True).filter(
-                    Q(start_date__isnull=True) | Q(start_date__lte=today)
-                )
-                if not started_cohorts.exists():
-                    raise PermissionDenied("You must be enrolled in a started cohort to submit quizzes.")
+            from apps.payments.services.payment_service import PaymentService
+            if not PaymentService.has_active_tuition(user):
+                raise PermissionDenied("Please complete tuition payment before submitting quizzes.")
+            started_cohorts = user.enrolled_cohorts.filter(is_active=True).filter(
+                Q(start_date__isnull=True) | Q(start_date__lte=today)
+            )
+            if not started_cohorts.exists():
+                raise PermissionDenied("You must be enrolled in a started cohort to submit quizzes.")
 
-                active_cohorts = started_cohorts.filter(
-                    Q(end_date__isnull=True) | Q(end_date__gte=today)
-                )
-                if not active_cohorts.exists():
-                    raise PermissionDenied("Cannot submit: your cohort has ended.")
+            active_cohorts = started_cohorts.filter(
+                Q(end_date__isnull=True) | Q(end_date__gte=today)
+            )
+            if not active_cohorts.exists():
+                raise PermissionDenied("Cannot submit: your cohort has ended.")
 
-                enrolled_cohort_ids = list(active_cohorts.values_list("id", flat=True))
-                schedules = CohortQuizSchedule.objects.filter(
-                    cohort_id__in=enrolled_cohort_ids,
-                    quiz=quiz,
+            enrolled_cohort_ids = list(active_cohorts.values_list("id", flat=True))
+            schedules = CohortQuizSchedule.objects.filter(
+                cohort_id__in=enrolled_cohort_ids,
+                quiz=quiz,
+            )
+            sch = schedules.filter(is_published=True, is_locked=False).first()
+            if not sch and quiz.allow_tutor_scheduling:
+                raise PermissionDenied("Cannot submit: This quiz is currently locked by your instructor.")
+            if sch:
+                effective_open = sch.open_date
+                effective_close = sch.extended_deadline or sch.closing_date or (
+                    None if sch.allow_late_submission else sch.deadline
                 )
-                sch = schedules.filter(is_published=True, is_locked=False).first()
-                if not sch and quiz.allow_tutor_scheduling:
-                    raise PermissionDenied("Cannot submit: This quiz is currently locked by your instructor.")
-                if sch:
-                    effective_open = sch.open_date
-                    effective_close = sch.extended_deadline or sch.closing_date or (
-                        None if sch.allow_late_submission else sch.deadline
-                    )
 
             if effective_open and effective_open > now:
                 formatted_date = effective_open.strftime("%Y-%m-%d %H:%M")
@@ -513,15 +571,6 @@ class QuizSubmitView(SuccessResponseMixin, APIView):
                     "This quiz is closed and no longer accepts submissions."
                 )
 
-        # Check attempts limit
-        prior_attempts = QuizSubmission.objects.filter(quiz=quiz, student=user).count()
-        if quiz.max_attempts > 0 and prior_attempts >= quiz.max_attempts:
-            raise PermissionDenied(
-                f"You have already reached the maximum attempts ({quiz.max_attempts}) for this quiz."
-            )
-
-        attempt_number = prior_attempts + 1
-
         # Extract submitted payload
         student_answers = request.data.get("student_answers", {})
         if isinstance(student_answers, str):
@@ -533,9 +582,12 @@ class QuizSubmitView(SuccessResponseMixin, APIView):
 
         work_submission_text = request.data.get("work_submission_text", "")
         work_submission_file = request.FILES.get("work_submission_file")
+        if work_submission_file is not None:
+            from apps.core.validators import validate_document_or_image_upload
+            work_submission_file = validate_document_or_image_upload(work_submission_file, max_size_mb=15)
 
-        time_spent_seconds = int(request.data.get("time_spent_seconds", 0) or 0)
-        tab_switch_count = int(request.data.get("tab_switch_count", 0) or 0)
+        time_spent_seconds = max(0, int(request.data.get("time_spent_seconds", 0) or 0))
+        tab_switch_count = max(0, int(request.data.get("tab_switch_count", 0) or 0))
         proctoring_violations = request.data.get("proctoring_violations", [])
         if isinstance(proctoring_violations, str):
             import json
@@ -555,6 +607,9 @@ class QuizSubmitView(SuccessResponseMixin, APIView):
         is_flagged = False
         if quiz.quiz_type == QuizType.LIVE_TIMED and quiz.enable_proctoring:
             if tab_switch_count > quiz.max_tab_switches_allowed:
+                is_flagged = True
+        if quiz.time_limit_minutes and quiz.time_limit_minutes > 0:
+            if time_spent_seconds > (quiz.time_limit_minutes * 60 + 60):
                 is_flagged = True
 
         # Calculate scores if quiz has items
@@ -598,27 +653,39 @@ class QuizSubmitView(SuccessResponseMixin, APIView):
         is_auto_graded = bool(items or quiz.quiz_type == QuizType.LIVE_TIMED)
         auto_score = earned_points if is_auto_graded else None
 
-        submission = QuizSubmission.objects.create(
-            quiz=quiz,
-            student=user,
-            cohort=cohort,
-            attempt_number=attempt_number,
-            quiz_type=quiz.quiz_type,
-            score=earned_points,
-            total_score=total_possible,
-            percentage=percentage,
-            is_passed=is_passed,
-            is_auto_graded=is_auto_graded,
-            auto_score=auto_score,
-            student_answers=student_answers,
-            work_submission_text=work_submission_text,
-            work_submission_file=work_submission_file,
-            time_spent_seconds=time_spent_seconds,
-            tab_switch_count=tab_switch_count,
-            proctoring_violations=proctoring_violations,
-            is_flagged=is_flagged,
-            flagged_questions=flagged_questions,
-        )
+        # Atomic lock on User row to prevent concurrent submissions bypassing max_attempts
+        from django.db import transaction as db_tx
+        from django.contrib.auth import get_user_model
+        with db_tx.atomic():
+            get_user_model().objects.select_for_update().filter(pk=user.pk).first()
+            prior_attempts = QuizSubmission.objects.filter(quiz=quiz, student=user).count()
+            if quiz.max_attempts > 0 and prior_attempts >= quiz.max_attempts:
+                raise PermissionDenied(
+                    f"You have already reached the maximum attempts ({quiz.max_attempts}) for this quiz."
+                )
+            attempt_number = prior_attempts + 1
+
+            submission = QuizSubmission.objects.create(
+                quiz=quiz,
+                student=user,
+                cohort=cohort,
+                attempt_number=attempt_number,
+                quiz_type=quiz.quiz_type,
+                score=earned_points,
+                total_score=total_possible,
+                percentage=percentage,
+                is_passed=is_passed,
+                is_auto_graded=is_auto_graded,
+                auto_score=auto_score,
+                student_answers=student_answers,
+                work_submission_text=work_submission_text,
+                work_submission_file=work_submission_file,
+                time_spent_seconds=time_spent_seconds,
+                tab_switch_count=tab_switch_count,
+                proctoring_violations=proctoring_violations,
+                is_flagged=is_flagged,
+                flagged_questions=flagged_questions,
+            )
 
         return self.created_response(
             data=QuizSubmissionSerializer(submission, context={"request": request}).data,
@@ -636,10 +703,21 @@ class QuizSubmissionListView(SuccessResponseMixin, generics.ListAPIView):
     permission_classes = [permissions.IsAuthenticated]
     serializer_class = QuizSubmissionSerializer
 
+    def get_serializer_context(self):
+        ctx = super().get_serializer_context()
+        quiz_id = self.kwargs["pk"]
+        ctx["quiz_items_cache"] = list(QuizQuestionItem.objects.filter(quiz_id=quiz_id).order_by("sort_order"))
+        ctx["quiz_schedules_by_cohort"] = {
+            s.cohort_id: s for s in CohortQuizSchedule.objects.filter(quiz_id=quiz_id)
+        }
+        return ctx
+
     def get_queryset(self):
         quiz_id = self.kwargs["pk"]
         user = self.request.user
-        qs = QuizSubmission.objects.filter(quiz_id=quiz_id).select_related("student", "quiz", "cohort")
+        qs = QuizSubmission.objects.filter(quiz_id=quiz_id).select_related(
+            "student", "quiz", "cohort", "graded_by", "grade_overridden_by"
+        )
 
         if user.role in (UserRole.STUDENT, UserRole.GUEST):
             qs = qs.filter(student=user)

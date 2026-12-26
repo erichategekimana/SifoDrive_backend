@@ -1,6 +1,6 @@
 from rest_framework import serializers
 
-from apps.core.utils import PhoneNumberUtils
+from apps.core.utils import PhoneNumberUtils, redact_otp_in_text
 from apps.notifications.models import NotificationType, SMSNotification
 
 
@@ -20,6 +20,8 @@ class SMSNotificationSerializer(serializers.ModelSerializer):
             "sender_id",
             "provider",
             "provider_message_id",
+            "source_app",
+            "external_reference",
             "status",
             "retry_count",
             "error_message",
@@ -32,6 +34,18 @@ class SMSNotificationSerializer(serializers.ModelSerializer):
 
     def get_phone_obfuscated(self, obj: SMSNotification) -> str:
         return PhoneNumberUtils.obfuscate(obj.recipient_phone)
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if instance.message_type == NotificationType.OTP:
+            data["message_body"] = redact_otp_in_text(data.get("message_body") or "")
+            raw_resp = data.get("provider_response")
+            if isinstance(raw_resp, dict):
+                data["provider_response"] = {
+                    k: (redact_otp_in_text(v) if k in ("message", "text", "body") and isinstance(v, str) else v)
+                    for k, v in raw_resp.items()
+                }
+        return data
 
 
 class DirectSMSRequestSerializer(serializers.Serializer):

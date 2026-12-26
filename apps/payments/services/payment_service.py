@@ -9,6 +9,8 @@ import logging
 import uuid
 from typing import Any, Dict, Optional
 
+from decimal import Decimal
+from django.db import transaction as db_transaction
 from django.utils import timezone
 
 from apps.payments.services.momo_client import MTNMomoClient, MTNMomoException
@@ -110,7 +112,12 @@ class PaymentService:
                 credits_added=credits_added,
                 metadata=meta,
             )
-            logger.info("Recorded Transaction in PostgreSQL [PENDING]: ref=%s, phone=%s, amount=%s", reference_id, clean_payer, amount)
+            logger.info(
+                "Recorded Transaction in PostgreSQL [PENDING]: ref=%s, phone=%s, amount=%s",
+                reference_id,
+                PhoneNumberUtils.obfuscate(clean_payer),
+                amount,
+            )
         except Exception as exc:
             logger.warning("Could not persist Transaction in PostgreSQL (fallback to JSON ledger active): %s", exc)
 
@@ -209,18 +216,68 @@ class PaymentService:
             }
 
         ref_str = str(ref_id)
-        logger.info("Processing MoMo webhook for ref=%s, status=%s, tx_id=%s", ref_str, raw_status, financial_tx_id)
+        logger.info("Processing MoMo webhook for ref=%s, claimed_status=%s, tx_id=%s", ref_str, raw_status, financial_tx_id)
 
-        if raw_status in ("SUCCESS", "SUCCESSFUL"):
+        # Always verify transaction status authoritatively with MTN MoMo Collection API
+        # (never trust client-supplied webhook payload alone).
+        try:
+            verified = cls.check_momo_status(ref_str)
+        except Exception as exc:
+            logger.error("MoMo webhook verification failed against MTN API for ref=%s: %s", ref_str, exc)
+            return {
+                "success": False,
+                "reference_id": ref_str,
+                "payment_status": "UNVERIFIED",
+                "message": "Could not verify transaction status with MTN MoMo.",
+            }
+
+        verified_status = (verified.get("status") or "PENDING").upper()
+        verified_tx_id = verified.get("financialTransactionId") or financial_tx_id
+
+        # Verify expected amount & currency against our PostgreSQL Transaction record when present
+        try:
+            from apps.payments.models import Transaction
+            ref_uuid = uuid.UUID(ref_str)
+            with db_transaction.atomic():
+                tx = Transaction.objects.select_for_update().filter(idempotency_key=ref_uuid).first()
+                if tx and verified_status in ("SUCCESS", "SUCCESSFUL"):
+                    momo_amount = verified.get("amount")
+                    momo_currency = (verified.get("currency") or "").upper()
+                    if momo_amount is not None and Decimal(str(momo_amount)) < Decimal(str(tx.amount)):
+                        logger.error(
+                            "MoMo amount mismatch for ref=%s: expected=%s got=%s",
+                            ref_str, tx.amount, momo_amount,
+                        )
+                        return {
+                            "success": False,
+                            "reference_id": ref_str,
+                            "payment_status": "AMOUNT_MISMATCH",
+                            "message": "Verified payment amount does not match expected amount.",
+                        }
+                    if momo_currency and tx.currency and momo_currency != tx.currency.upper():
+                        logger.error(
+                            "MoMo currency mismatch for ref=%s: expected=%s got=%s",
+                            ref_str, tx.currency, momo_currency,
+                        )
+                        return {
+                            "success": False,
+                            "reference_id": ref_str,
+                            "payment_status": "CURRENCY_MISMATCH",
+                            "message": "Verified payment currency does not match expected currency.",
+                        }
+        except ValueError:
+            pass
+
+        if verified_status in ("SUCCESS", "SUCCESSFUL"):
             fulfillment = ExamCreditService.fulfill_successful_momo_payment(
                 reference_id=ref_str,
-                financial_transaction_id=financial_tx_id,
-                webhook_payload=payload,
+                financial_transaction_id=verified_tx_id,
+                webhook_payload=verified,
             )
             cls.record_successful_transaction(
                 reference_id=ref_str,
-                financial_transaction_id=financial_tx_id,
-                webhook_payload=payload,
+                financial_transaction_id=verified_tx_id,
+                webhook_payload=verified,
             )
             tuition_result = cls.fulfill_student_tuition(ref_str)
             return {
@@ -231,17 +288,17 @@ class PaymentService:
                 or fulfillment.get("message", "Payment fulfilled successfully."),
             }
 
-        elif raw_status in ("FAIL", "FAILED", "REJECTED", "TIMEOUT"):
-            reason = payload.get("reason") or "Payment was rejected or cancelled on customer device."
+        elif verified_status in ("FAIL", "FAILED", "REJECTED", "TIMEOUT"):
+            reason = verified.get("reason") or payload.get("reason") or "Payment was rejected or cancelled on customer device."
             ExamCreditService.mark_payment_failed(
                 reference_id=ref_str,
                 reason=reason,
-                webhook_payload=payload,
+                webhook_payload=verified,
             )
             cls.record_failed_transaction(
                 reference_id=ref_str,
                 reason=reason,
-                webhook_payload=payload,
+                webhook_payload=verified,
             )
             return {
                 "success": True,
@@ -253,7 +310,7 @@ class PaymentService:
         return {
             "success": True,
             "reference_id": ref_str,
-            "payment_status": raw_status or "PENDING",
+            "payment_status": verified_status or "PENDING",
             "message": "Callback received for pending transaction.",
         }
 
@@ -279,10 +336,8 @@ class PaymentService:
 
             payer = tx.payer
             if payer.role == UserRole.GUEST and payer.status == AccountStatus.ACTIVE and payer.is_active:
-                if not payer.privacy_policy_accepted:
-                    payer.privacy_policy_accepted = True
-                    payer.privacy_policy_accepted_at = timezone.now()
-                    payer.save(update_fields=["privacy_policy_accepted", "privacy_policy_accepted_at"])
+                # Never fabricate Privacy Policy consent (Rwanda Law No. 058/2021 Art. 6 & 17).
+                # Explicit consent is enforced when initiating tuition payment or upgrading.
                 StudentService.upgrade_guest_to_student(payer)
 
             if payer.role == UserRole.STUDENT:
@@ -369,27 +424,42 @@ class PaymentService:
         return {"reference_id": reference_id, "status": "PENDING"}
 
     @classmethod
-    def has_active_tuition(cls, user) -> bool:
-        """Check if a student has a PAID or CONDITIONAL tuition standing."""
+    def has_active_tuition(cls, user, *, use_cache: bool = True) -> bool:
+        """
+        Check if a student has PAID, CONDITIONAL, or tuition-exempt standing,
+        or a confirmed SUCCESSFUL STUDENT_TUITION transaction.
+        Cohort membership alone NEVER grants active tuition status.
+        Result is memoized on the in-memory User instance for the duration of the request.
+        """
         if not user or not getattr(user, "is_authenticated", False):
             return False
+        if use_cache and hasattr(user, "_cached_has_active_tuition"):
+            return bool(user._cached_has_active_tuition)
+
         from apps.accounts.models.student import StudentProfile, TuitionPaymentStatus
         from apps.payments.models import Transaction
 
-        profile = StudentProfile.objects.filter(user=user).only(
-            "tuition_payment_status", "tuition_exempt"
-        ).first()
-        if profile and (
-            profile.tuition_exempt
-            or profile.tuition_payment_status in (TuitionPaymentStatus.PAID, TuitionPaymentStatus.CONDITIONAL)
-        ):
-            return True
+        profile = getattr(user, "_cached_student_profile", None)
+        if profile is None and "student_profile" in getattr(user._state, "fields_cache", {}):
+            profile = user._state.fields_cache.get("student_profile")
+        if profile is None:
+            profile = StudentProfile.objects.filter(user=user).only(
+                "tuition_payment_status", "tuition_exempt"
+            ).first()
 
-        if hasattr(user, "enrolled_cohorts") and user.enrolled_cohorts.filter(is_active=True).exclude(status="ended").exists():
-            return True
+        result = bool(
+            profile
+            and (
+                profile.tuition_exempt
+                or profile.tuition_payment_status in (TuitionPaymentStatus.PAID, TuitionPaymentStatus.CONDITIONAL)
+            )
+        )
+        if not result:
+            result = Transaction.objects.filter(
+                payer=user,
+                fee_type="STUDENT_TUITION",
+                status="SUCCESSFUL",
+            ).exists()
 
-        return Transaction.objects.filter(
-            payer=user,
-            fee_type="STUDENT_TUITION",
-            status="SUCCESSFUL",
-        ).exists()
+        user._cached_has_active_tuition = result
+        return result

@@ -1,5 +1,7 @@
 from rest_framework import serializers
 
+from apps.core.validators import validate_proctoring_media_upload
+
 from apps.examinations.models import (
     ExamSession,
     ExamSessionStatus,
@@ -321,6 +323,9 @@ class ProctorEventInputSerializer(serializers.Serializer):
     media_file = serializers.FileField(required=False, allow_null=True)
     metadata = serializers.JSONField(required=False, default=dict)
 
+    def validate_media_file(self, file_obj):
+        return validate_proctoring_media_upload(file_obj, max_size_mb=25)
+
 
 class StartStudentExamSerializer(serializers.Serializer):
     """Preflight diagnostic confirmation payload to launch student exam."""
@@ -330,11 +335,15 @@ class StartStudentExamSerializer(serializers.Serializer):
 
 
 class BuyExamPackageSerializer(serializers.Serializer):
-    """Payload to purchase exam credits via MoMo."""
+    """Payload to purchase exam credits or Enterprise membership via MoMo."""
 
     package_key = serializers.CharField(max_length=32)
     paying_number = serializers.CharField(max_length=32)
-    phone_number = serializers.CharField(max_length=32, required=False, allow_blank=True)
+    phone_number = serializers.CharField(max_length=128, required=False, allow_blank=True)
     full_name = serializers.CharField(max_length=128, required=False, allow_blank=True)
     exam_count = serializers.IntegerField(required=False, min_value=1, max_value=100)
+    enterprise_duration = serializers.ChoiceField(
+        choices=["WEEKLY", "MONTHLY", "ANNUAL"],
+        required=False,
+    )
 

@@ -3,10 +3,16 @@ from django.utils import timezone
 from rest_framework import generics
 from rest_framework.views import APIView
 
+from apps.accounts.constants import UserRole
 from apps.core.mixins import SuccessResponseMixin
-from apps.core.permissions import IsAdminLevel
+from apps.core.permissions import HasRole
 from apps.audit.models import AuditLog
 from apps.audit.serializers import AuditLogSerializer
+
+
+class IsAuditViewer(HasRole):
+    """Strictly restricts audit logs to SYSTEM_ADMIN and BOARD_REVIEWER."""
+    allowed_roles = (UserRole.SYSTEM_ADMIN, UserRole.BOARD_REVIEWER)
 
 
 class AuditLogListView(SuccessResponseMixin, generics.ListAPIView):
@@ -24,7 +30,7 @@ class AuditLogListView(SuccessResponseMixin, generics.ListAPIView):
       ?object_type=BookingOrder
     """
 
-    permission_classes = [IsAdminLevel]
+    permission_classes = [IsAuditViewer]
     serializer_class = AuditLogSerializer
     filterset_fields = ["action", "severity", "http_method", "object_type"]
     search_fields = [
@@ -55,7 +61,7 @@ class AuditLogDetailView(SuccessResponseMixin, generics.RetrieveAPIView):
     Retrieve a single audit log entry with hash verification status.
     """
 
-    permission_classes = [IsAdminLevel]
+    permission_classes = [IsAuditViewer]
     serializer_class = AuditLogSerializer
     queryset = AuditLog.objects.all()
     lookup_field = "id"
@@ -69,7 +75,7 @@ class UserAuditTrailView(SuccessResponseMixin, generics.ListAPIView):
     or targeting their account. Used by SYSTEM_ADMIN for compliance investigations.
     """
 
-    permission_classes = [IsAdminLevel]
+    permission_classes = [IsAuditViewer]
     serializer_class = AuditLogSerializer
     ordering = ["-timestamp"]
 
@@ -86,7 +92,7 @@ class CriticalEventsView(SuccessResponseMixin, generics.ListAPIView):
     from the last 24 hours by default.
     """
 
-    permission_classes = [IsAdminLevel]
+    permission_classes = [IsAuditViewer]
     serializer_class = AuditLogSerializer
     ordering = ["-timestamp"]
 
@@ -103,7 +109,7 @@ class IntegrityStatsView(SuccessResponseMixin, APIView):
     For full check, use: python manage.py verify_audit_integrity
     """
 
-    permission_classes = [IsAdminLevel]
+    permission_classes = [IsAuditViewer]
 
     def get(self, request, *args, **kwargs):
         recent = AuditLog.objects.order_by("-timestamp")[:1000]

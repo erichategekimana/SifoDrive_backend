@@ -121,6 +121,10 @@ class StudentProfile(UUIDModel, TimeStampedModel):
         app_label = 'accounts'
         verbose_name = _("Student Profile")
         verbose_name_plural = _("Student Profiles")
+        indexes = [
+            models.Index(fields=["reserved_cohort", "reservation_expires_at"], name="acc_sp_res_coh_exp_idx"),
+            models.Index(fields=["tuition_payment_status", "reservation_expires_at"], name="acc_sp_tuit_exp_idx"),
+        ]
 
     def __str__(self) -> str:
         return f"Profile — {self.user.student_id or self.user.phone_number}"

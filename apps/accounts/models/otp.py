@@ -1,5 +1,8 @@
 import hashlib
+import hmac
+from django.conf import settings
 from django.db import models
+from django.db.models import F
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
@@ -76,11 +79,18 @@ class OTPVerification(UUIDModel, TimeStampedModel):
         self.save(update_fields=["is_used"])
 
     def increment_attempts(self) -> None:
-        """Track failed attempts for rate limiting."""
-        self.attempt_count += 1
-        self.save(update_fields=["attempt_count"])
+        """Atomically track failed attempts for rate limiting."""
+        OTPVerification.objects.filter(pk=self.pk).update(attempt_count=F("attempt_count") + 1)
+        self.refresh_from_db(fields=["attempt_count"])
 
     @classmethod
-    def hash_otp(cls, raw_otp: str) -> str:
-        """Return a SHA-256 hex digest of the raw OTP code."""
-        return hashlib.sha256(raw_otp.encode()).hexdigest()
+    def hash_otp(cls, raw_otp: str, phone_number: str = "", purpose: str = "") -> str:
+        """Return a keyed HMAC-SHA256 hex digest bound to phone and purpose."""
+        key = str(getattr(settings, "SECRET_KEY", "")).encode("utf-8")
+        msg = f"{phone_number}:{purpose}:{raw_otp}".encode("utf-8")
+        return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+    @classmethod
+    def legacy_hash_otp(cls, raw_otp: str) -> str:
+        """Legacy unsalted SHA-256 hash retained only for verifying in-flight OTPs."""
+        return hashlib.sha256(raw_otp.encode("utf-8")).hexdigest()

@@ -118,27 +118,66 @@ def system_admin_user(db):
 
 
 @pytest.mark.django_db
-def test_system_admin_can_post_announcements_and_training_admin_forbidden(
-    system_admin_user, student_user, training_admin_user
+def test_admins_can_post_edit_delete_announcements_and_student_forbidden(
+    system_admin_user, student_user, training_admin_user, tutor_user
 ):
     from apps.lms.models import AnnouncementTargetType
 
-    # 1. Training admin attempts to post a bulletin -> MUST BE FORBIDDEN (403)
-    train_client = APIClient()
-    train_client.force_authenticate(user=training_admin_user)
-    forbidden_res = train_client.post(
+    # 1. Student cannot post announcements -> 403
+    student_client = APIClient()
+    student_client.force_authenticate(user=student_user)
+    student_post = student_client.post(
         "/api/v1/lms/support/announcements/",
         {
-            "title": "Training Admin Attempt",
-            "content": "This should not be allowed.",
+            "title": "Student Attempt",
+            "content": "Should be forbidden.",
             "target_type": AnnouncementTargetType.PLATFORM_WIDE,
-            "category": "PLATFORM_UPDATE",
         },
         format="json",
     )
-    assert forbidden_res.status_code == status.HTTP_403_FORBIDDEN
+    assert student_post.status_code == status.HTTP_403_FORBIDDEN
 
-    # 2. System Admin creates platform update & help announcement -> SUCCEEDS (201)
+    # 2. Tutor cannot post PLATFORM_WIDE announcement -> 400 validation error
+    tutor_client = APIClient()
+    tutor_client.force_authenticate(user=tutor_user)
+    tutor_platform = tutor_client.post(
+        "/api/v1/lms/support/announcements/",
+        {
+            "title": "Tutor Platform Attempt",
+            "content": "Tutors are restricted to assigned cohorts.",
+            "target_type": AnnouncementTargetType.PLATFORM_WIDE,
+        },
+        format="json",
+    )
+    assert tutor_platform.status_code == status.HTTP_400_BAD_REQUEST
+
+    # 3. Training Admin creates platform announcement -> SUCCEEDS (201)
+    train_client = APIClient()
+    train_client.force_authenticate(user=training_admin_user)
+    train_res = train_client.post(
+        "/api/v1/lms/support/announcements/",
+        {
+            "title": "Training Schedule Notice",
+            "content": "Evening classes start at 18:00 CAT.",
+            "target_type": AnnouncementTargetType.PLATFORM_WIDE,
+            "category": "TRAINING",
+        },
+        format="json",
+    )
+    assert train_res.status_code == status.HTTP_201_CREATED
+    train_ann_id = train_res.data["data"]["id"]
+
+    # Training Admin can PATCH own announcement
+    patch_own = train_client.patch(
+        f"/api/v1/lms/support/announcements/{train_ann_id}/",
+        {"is_pinned": True, "title": "Updated Training Schedule"},
+        format="json",
+    )
+    assert patch_own.status_code == status.HTTP_200_OK
+    assert patch_own.data["data"]["is_pinned"] is True
+    assert patch_own.data["data"]["title"] == "Updated Training Schedule"
+
+    # 4. System Admin creates platform update & help announcement -> SUCCEEDS (201)
     admin_client = APIClient()
     admin_client.force_authenticate(user=system_admin_user)
     post_res = admin_client.post(
@@ -158,20 +197,20 @@ def test_system_admin_can_post_announcements_and_training_admin_forbidden(
     assert post_res.data["data"]["category"] == "PLATFORM_UPDATE"
     assert post_res.data["data"]["is_pinned"] is True
 
-    # 3. Student can view this platform-wide announcement in Support tab
-    student_client = APIClient()
-    student_client.force_authenticate(user=student_user)
+    # Training Admin CANNOT delete System Admin's announcement -> 403
+    train_del_sys = train_client.delete(f"/api/v1/lms/support/announcements/{ann_id}/")
+    assert train_del_sys.status_code == status.HTTP_403_FORBIDDEN
+
+    # 5. Student can view platform-wide announcements
     get_res = student_client.get("/api/v1/lms/support/announcements/")
     assert get_res.status_code == status.HTTP_200_OK
-    assert len(get_res.data["data"]) == 1
-    assert get_res.data["data"][0]["title"] == "Platform Maintenance & Feature Release"
-    assert get_res.data["data"][0]["category"] == "PLATFORM_UPDATE"
+    assert len(get_res.data["data"]) == 2
 
-    # 4. System Admin can delete the announcement
-    del_res = admin_client.delete(f"/api/v1/lms/support/announcements/{ann_id}/")
-    assert del_res.status_code == status.HTTP_200_OK
+    # 6. System Admin can delete both announcements
+    assert admin_client.delete(f"/api/v1/lms/support/announcements/{ann_id}/").status_code == status.HTTP_200_OK
+    assert train_client.delete(f"/api/v1/lms/support/announcements/{train_ann_id}/").status_code == status.HTTP_200_OK
 
-    # 5. Announcement is no longer visible
+    # 7. Announcements are no longer visible
     get_res_after = student_client.get("/api/v1/lms/support/announcements/")
     assert len(get_res_after.data["data"]) == 0
 

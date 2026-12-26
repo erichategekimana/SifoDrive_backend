@@ -36,6 +36,12 @@ class Transaction(BaseModel):
         app_label = 'payments'
         verbose_name = _('Transaction')
         ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['payer', 'fee_type', 'status'], name='pay_tx_payer_fee_stat_idx'),
+            models.Index(fields=['payer', '-created_at'], name='pay_tx_payer_created_idx'),
+            models.Index(fields=['recipient_phone', 'status'], name='pay_tx_recip_stat_idx'),
+            models.Index(fields=['fee_type', 'status'], name='pay_tx_fee_stat_idx'),
+        ]
 
     def __str__(self):
         return f'[{self.provider}] {self.fee_type} — {self.amount} RWF [{self.status}]'

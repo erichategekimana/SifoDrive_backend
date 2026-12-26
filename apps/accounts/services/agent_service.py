@@ -44,7 +44,29 @@ DEFAULT_COMMISSIONS = [
         "service_name": "EXAM_PURCHASE",
         "default_client_price_rwf": 2000,
         "commission_fee_rwf": 300,
-        "notes": "Mock exam test bundle package purchase.",
+        "commission_tiers": [
+            {"key": "QTY_1_5", "label": "1–5 Exams", "min_qty": 1, "max_qty": 5, "commission_rwf": 300},
+            {"key": "QTY_6_10", "label": "6–10 Exams", "min_qty": 6, "max_qty": 10, "commission_rwf": 600},
+            {"key": "QTY_11_20", "label": "11–20 Exams", "min_qty": 11, "max_qty": 20, "commission_rwf": 1000},
+            {"key": "ENTERPRISE_WEEKLY", "label": "Enterprise (Weekly)", "duration": "WEEKLY", "commission_rwf": 2000},
+            {"key": "ENTERPRISE_MONTHLY", "label": "Enterprise (Monthly)", "duration": "MONTHLY", "commission_rwf": 5000},
+            {"key": "ENTERPRISE_ANNUAL", "label": "Enterprise (Annual)", "duration": "ANNUAL", "commission_rwf": 25000},
+        ],
+        "notes": "Mock exam test bundle & Enterprise pass purchase.",
+    },
+    {
+        "service_type": CommissionServiceType.STUDENT_REGISTRATION,
+        "service_name": "STUDENT_REGISTRATION",
+        "default_client_price_rwf": 25000,
+        "commission_fee_rwf": 1000,
+        "notes": "Student registration & enrollment service.",
+    },
+    {
+        "service_type": CommissionServiceType.ENTERPRISE_REGISTRATION,
+        "service_name": "ENTERPRISE_REGISTRATION",
+        "default_client_price_rwf": 0,
+        "commission_fee_rwf": 1500,
+        "notes": "Enterprise / school / fleet registration.",
     },
     {
         "service_type": CommissionServiceType.LEARNING_FEE,
@@ -70,16 +92,20 @@ class AgentService:
     def ensure_default_commission_configs(cls) -> None:
         """Seed or verify default per-service commission rates if missing."""
         for item in DEFAULT_COMMISSIONS:
-            ServiceCommissionConfig.objects.get_or_create(
+            config, created = ServiceCommissionConfig.objects.get_or_create(
                 service_type=item["service_type"],
                 defaults={
                     "service_name": item["service_name"],
                     "default_client_price_rwf": item["default_client_price_rwf"],
                     "commission_fee_rwf": item["commission_fee_rwf"],
+                    "commission_tiers": item.get("commission_tiers", []),
                     "notes": item["notes"],
                     "is_active": True,
                 },
             )
+            if not created and item.get("commission_tiers") and not config.commission_tiers:
+                config.commission_tiers = item["commission_tiers"]
+                config.save(update_fields=["commission_tiers", "updated_at"])
 
     @classmethod
     def generate_agent_code(cls) -> str:
@@ -193,6 +219,13 @@ class AgentService:
         if role == UserRole.STUDENT:
             from apps.accounts.models import StudentProfile
             StudentProfile.objects.get_or_create(user=client)
+            try:
+                from apps.live_classes.services import CohortService
+                from apps.payments.models import TuitionConfig
+                hold_hours = TuitionConfig.get_active().seat_hold_hours
+                CohortService.reserve_seat_in_default_open_cohort(client, hold_hours=hold_hours)
+            except Exception as e:
+                logger.warning("Could not reserve seat for agent-onboarded student: %s", e)
 
         try:
             from apps.audit.services import AuditService
@@ -230,14 +263,22 @@ class AgentService:
         amount_paid_by_client: Optional[int] = None,
         custom_commission: Optional[int] = None,
         notes: str = "",
+        exam_count: int = 1,
+        enterprise_duration: str = "",
+        client_name: str = "",
+        client_phone: str = "",
     ) -> AgentCommission:
         """
         Record an accrued commission for an agent who completed/facilitated a service for a client.
         Calculates commission from ServiceCommissionConfig and updates agent accrued balance.
         """
         profile = cls.validate_active_agent(agent, service_type=service_type)
-        clean_ref = service_reference.strip()
-        if clean_ref and AgentCommission.objects.filter(
+        # Lock AgentProfile row to prevent concurrent accrual races
+        profile = AgentProfile.objects.select_for_update().get(pk=profile.pk)
+        clean_ref = (service_reference or "").strip()
+        if not clean_ref:
+            raise ValueError("A non-empty unique service_reference is required to record a commission.")
+        if AgentCommission.objects.filter(
             agent=agent, service_type=service_type, service_reference=clean_ref
         ).exists():
             raise ValueError(f"Commission for reference '{clean_ref}' has already been recorded.")
@@ -247,11 +288,21 @@ class AgentService:
             raise ValueError(f"Service {service_type} is not configured or is currently disabled.")
 
         client_paid = amount_paid_by_client if amount_paid_by_client is not None else config.default_client_price_rwf
-        commission_amount = custom_commission if custom_commission is not None else config.commission_fee_rwf
+        if custom_commission is not None:
+            commission_amount = custom_commission
+        elif service_type == CommissionServiceType.EXAM_PURCHASE:
+            commission_amount = config.get_commission_for_purchase(
+                exam_count=exam_count,
+                enterprise_duration=enterprise_duration,
+            )
+        else:
+            commission_amount = config.commission_fee_rwf
 
         commission = AgentCommission.objects.create(
             agent=agent,
             client=client,
+            client_display_name=(client_name or "").strip(),
+            client_display_phone=(client_phone or "").strip(),
             service_type=service_type,
             service_reference=clean_ref,
             amount_paid_by_client_rwf=client_paid,
@@ -260,17 +311,68 @@ class AgentService:
             notes=notes.strip(),
         )
 
-        profile.total_accrued_rwf += commission_amount
-        profile.save(update_fields=["total_accrued_rwf", "updated_at"])
+        from django.db.models import F
+        from apps.core.utils import PhoneNumberUtils
+
+        AgentProfile.objects.filter(pk=profile.pk).update(
+            total_accrued_rwf=F("total_accrued_rwf") + commission_amount,
+            updated_at=timezone.now(),
+        )
+        profile.refresh_from_db(fields=["total_accrued_rwf", "updated_at"])
 
         logger.info(
             "Accrued %d RWF commission for Agent %s on service %s (Ref: %s)",
             commission_amount,
-            agent.phone_number,
+            PhoneNumberUtils.obfuscate(agent.phone_number or ""),
             service_type,
-            service_reference,
+            clean_ref,
         )
         return commission
+
+    @classmethod
+    def try_record_public_service_commission(
+        cls,
+        user: Optional[User],
+        service_type: str,
+        service_reference: str = "",
+        client: Optional[User] = None,
+        amount_paid_by_client: Optional[int] = None,
+        exam_count: int = 1,
+        enterprise_duration: str = "",
+        client_name: str = "",
+        client_phone: str = "",
+        notes: str = "",
+    ) -> Optional[AgentCommission]:
+        """
+        Safely award commission if `user` is an authenticated, approved AGENT
+        permitted for `service_type`. Never raises on non-agent or duplicate/disabled checks.
+        """
+        if not user or not getattr(user, "is_authenticated", False):
+            return None
+        if getattr(user, "role", None) != UserRole.AGENT:
+            return None
+        try:
+            return cls.record_service_commission(
+                agent=user,
+                client=client,
+                service_type=service_type,
+                service_reference=service_reference,
+                amount_paid_by_client=amount_paid_by_client,
+                exam_count=exam_count,
+                enterprise_duration=enterprise_duration,
+                client_name=client_name,
+                client_phone=client_phone,
+                notes=notes,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Skipped agent commission for %s (%s ref=%s): %s",
+                getattr(user, "phone_number", user.id),
+                service_type,
+                service_reference,
+                exc,
+            )
+            return None
 
     @classmethod
     @transaction.atomic
@@ -288,23 +390,24 @@ class AgentService:
         if agent.role != UserRole.AGENT:
             raise ValueError("Target user is not an agent.")
 
-        profile = getattr(agent, "agent_profile", None)
+        profile = AgentProfile.objects.select_for_update().filter(user=agent).first()
         if not profile:
             raise ValueError("Agent profile not found.")
 
         pending_balance = profile.pending_balance_rwf
         if pending_balance <= 0:
-            raise ValueError(f"Agent {agent.phone_number} has no pending commission balance to settle.")
+            raise ValueError("Agent has no pending commission balance to settle.")
 
         to_settle = payout_amount if payout_amount is not None else pending_balance
         if to_settle <= 0 or to_settle > pending_balance:
             raise ValueError(f"Invalid payout amount: {to_settle}. Available balance: {pending_balance} RWF.")
 
         batch_id = f"PAY-{timezone.now().strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
-        accrued_items = AgentCommission.objects.filter(
-            agent=agent,
-            status=CommissionStatus.ACCRUED
-        ).order_by("created_at")
+        accrued_items = (
+            AgentCommission.objects.select_for_update()
+            .filter(agent=agent, status=CommissionStatus.ACCRUED)
+            .order_by("created_at")
+        )
 
         settled_so_far = 0
         items_settled_count = 0
@@ -327,10 +430,15 @@ class AgentService:
             min_amt = first_item.commission_amount_rwf if first_item else pending_balance
             raise ValueError(f"Payout amount must be at least {min_amt} RWF to settle the oldest accrued item.")
 
+        from django.db.models import F
+        from apps.core.utils import PhoneNumberUtils
+
         actual_settled = settled_so_far
-        profile.total_paid_out_rwf += actual_settled
-        profile.last_payout_date = timezone.now().date()
-        profile.save(update_fields=["total_paid_out_rwf", "last_payout_date", "updated_at"])
+        AgentProfile.objects.filter(pk=profile.pk).update(
+            total_paid_out_rwf=F("total_paid_out_rwf") + actual_settled,
+            last_payout_date=timezone.now().date(),
+            updated_at=timezone.now(),
+        )
 
         try:
             from apps.notifications.services import NotificationService
@@ -345,7 +453,7 @@ class AgentService:
         logger.info(
             "Settled monthly payout of %d RWF for Agent %s (Batch %s, Records: %d)",
             actual_settled,
-            agent.phone_number,
+            PhoneNumberUtils.obfuscate(agent.phone_number or ""),
             batch_id,
             items_settled_count,
         )
@@ -425,12 +533,20 @@ class AgentService:
                 UserRole.SYSTEM_ADMIN,
             ]
         )
-        total_staff = staff_qs.count()
-        total_agents = staff_qs.filter(role=UserRole.AGENT).count()
-        total_tutors = staff_qs.filter(role=UserRole.TUTOR).count()
-        total_training_admins = staff_qs.filter(role=UserRole.TRAINING_ADMIN).count()
-        total_board_reviewers = staff_qs.filter(role=UserRole.BOARD_REVIEWER).count()
-        total_enterprise_admins = staff_qs.filter(role=UserRole.ENTERPRISE_ADMIN).count()
+        staff_agg = staff_qs.aggregate(
+            total_staff=Count("id"),
+            total_agents=Count("id", filter=Q(role=UserRole.AGENT)),
+            total_tutors=Count("id", filter=Q(role=UserRole.TUTOR)),
+            total_training_admins=Count("id", filter=Q(role=UserRole.TRAINING_ADMIN)),
+            total_board_reviewers=Count("id", filter=Q(role=UserRole.BOARD_REVIEWER)),
+            total_enterprise_admins=Count("id", filter=Q(role=UserRole.ENTERPRISE_ADMIN)),
+        )
+        total_staff = staff_agg["total_staff"] or 0
+        total_agents = staff_agg["total_agents"] or 0
+        total_tutors = staff_agg["total_tutors"] or 0
+        total_training_admins = staff_agg["total_training_admins"] or 0
+        total_board_reviewers = staff_agg["total_board_reviewers"] or 0
+        total_enterprise_admins = staff_agg["total_enterprise_admins"] or 0
 
         commissions_agg = AgentCommission.objects.aggregate(
             total_accrued=Sum("commission_amount_rwf"),

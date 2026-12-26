@@ -6,10 +6,16 @@ enabled payment methods (MTN MoMo, Bank Transfer, Sponsored), and bank account d
 Managed exclusively by System Admins via Settings > Finance.
 """
 from django.conf import settings
+from django.core.cache import cache
 from django.db import models
+from django.utils.dateparse import parse_datetime
 from django.utils.translation import gettext_lazy as _
 
 from apps.core.models import TimeStampedModel, UUIDModel
+
+
+_TUITION_CONFIG_CACHE_KEY = "tuition_config:active:v1"
+_TUITION_CONFIG_CACHE_TTL = 300  # 5 minutes
 
 
 class TuitionConfig(UUIDModel, TimeStampedModel):
@@ -74,25 +80,70 @@ class TuitionConfig(UUIDModel, TimeStampedModel):
     def __str__(self) -> str:
         return f"Student Tuition: {self.tuition_fee_rwf:,} RWF ({self.seat_hold_hours}h hold)"
 
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+        try:
+            cache.delete(_TUITION_CONFIG_CACHE_KEY)
+        except Exception:
+            pass
+
+    @classmethod
+    def _default_instance(cls) -> "TuitionConfig":
+        return cls(
+            tuition_fee_rwf=int(getattr(settings, "STUDENT_TUITION_FEE_RWF", 15000)),
+            seat_hold_hours=72,
+        )
+
     @classmethod
     def get_active(cls) -> "TuitionConfig":
         """
-        Return the singleton TuitionConfig row from PostgreSQL, creating it with defaults
-        if absent. Safely returns an unsaved default instance if migrations are pending.
+        Return the active singleton TuitionConfig (cached, read-only, zero GET writes).
         """
         try:
-            obj = cls.objects.order_by("created_at").first()
-            if obj:
+            cached = cache.get(_TUITION_CONFIG_CACHE_KEY)
+            if isinstance(cached, dict):
+                updated_raw = cached.get("updated_at")
+                obj = cls(
+                    tuition_fee_rwf=cached["tuition_fee_rwf"],
+                    seat_hold_hours=cached["seat_hold_hours"],
+                    momo_enabled=cached["momo_enabled"],
+                    bank_transfer_enabled=cached["bank_transfer_enabled"],
+                    sponsored_enabled=cached["sponsored_enabled"],
+                    bank_name=cached["bank_name"],
+                    bank_account_name=cached["bank_account_name"],
+                    bank_account_number=cached["bank_account_number"],
+                    bank_instructions=cached["bank_instructions"],
+                )
+                if updated_raw:
+                    obj.updated_at = parse_datetime(updated_raw)
                 return obj
-            return cls.objects.create(
-                tuition_fee_rwf=int(getattr(settings, "STUDENT_TUITION_FEE_RWF", 15000)),
-                seat_hold_hours=72,
-            )
         except Exception:
-            return cls(
-                tuition_fee_rwf=int(getattr(settings, "STUDENT_TUITION_FEE_RWF", 15000)),
-                seat_hold_hours=72,
-            )
+            pass
+
+        try:
+            obj = cls.objects.order_by("created_at").first()
+            if obj is None:
+                obj = cls._default_instance()
+            try:
+                cache.set(_TUITION_CONFIG_CACHE_KEY, obj.to_dict(), _TUITION_CONFIG_CACHE_TTL)
+            except Exception:
+                pass
+            return obj
+        except Exception:
+            return cls._default_instance()
+
+    @classmethod
+    def get_or_create_active(cls) -> "TuitionConfig":
+        """
+        Fetch or create the persistent singleton row for write operations (PATCH).
+        """
+        obj = cls.objects.order_by("created_at").first()
+        if obj:
+            return obj
+        return cls.objects.create(
+            tuition_fee_rwf=int(getattr(settings, "STUDENT_TUITION_FEE_RWF", 15000)),
+            seat_hold_hours=72,
+        )
 
     def to_dict(self) -> dict:
         return {

@@ -34,7 +34,7 @@ class ClassAttendanceListView(SuccessResponseMixin, generics.ListAPIView):
             _assert_tutor_can_access_live_class(self.request.user, live_class)
         return ClassAttendance.objects.filter(
             live_class_id=self.kwargs["pk"]
-        ).select_related("student", "marked_by")
+        ).select_related("live_class", "student", "marked_by")
 
     def list(self, request, *args, **kwargs):
         queryset = self.filter_queryset(self.get_queryset())
@@ -86,7 +86,7 @@ class MyAttendanceSummaryView(SuccessResponseMixin, APIView):
 
     def get(self, request):
         summary = AttendanceService.get_student_attendance_summary(request.user, for_student_view=True)
-        records = ClassAttendance.objects.filter(student=request.user).select_related("live_class")
+        records = ClassAttendance.objects.filter(student=request.user).select_related("live_class", "student", "marked_by")
         serializer = ClassAttendanceSerializer(records, many=True, context={"request": request, "for_student": True})
         return self.success_response(data={
             "summary": summary,
@@ -116,7 +116,7 @@ class StudentAttendanceDetailView(SuccessResponseMixin, APIView):
                 raise PermissionDenied("You can only view attendance for students in your assigned cohorts.")
 
         summary = AttendanceService.get_student_attendance_summary(student, for_student_view=False)
-        records = ClassAttendance.objects.filter(student=student).select_related("live_class")
+        records = ClassAttendance.objects.filter(student=student).select_related("live_class", "student", "marked_by")
         serializer = ClassAttendanceSerializer(records, many=True, context={"request": request, "for_student": False})
         return self.success_response(data={
             "student_id": str(student.id),

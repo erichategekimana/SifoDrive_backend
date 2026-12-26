@@ -26,16 +26,21 @@ from apps.lms.serializers.group_serializers import (
 )
 
 
-def _is_group_staff(user) -> bool:
-    return bool(
-        user
-        and user.is_authenticated
-        and (
-            getattr(user, "is_superuser", False)
-            or getattr(user, "role", None)
-            in ("TUTOR", "SYSTEM_ADMIN", "TRAINING_ADMIN", "BRANCH_ADMIN", "STAFF")
-        )
-    )
+def _is_group_staff(user, course_id=None) -> bool:
+    if not (user and user.is_authenticated):
+        return False
+    if getattr(user, "is_superuser", False) or getattr(user, "role", None) in (
+        "SYSTEM_ADMIN", "TRAINING_ADMIN"
+    ):
+        return True
+    if getattr(user, "role", None) == "TUTOR":
+        if course_id is None:
+            return True
+        from apps.lms.models import TutorCourseAssignment
+        return TutorCourseAssignment.objects.filter(
+            tutor=user, course_id=course_id, is_active=True
+        ).exists()
+    return False
 
 
 class CourseRosterView(SuccessResponseMixin, APIView):
@@ -54,6 +59,9 @@ class CourseRosterView(SuccessResponseMixin, APIView):
         user = request.user
 
         if user.role == UserRole.STUDENT:
+            from apps.payments.services.payment_service import PaymentService
+            if not PaymentService.has_active_tuition(user):
+                return self.success_response(data=[])
             today = timezone.now().date()
             my_cohorts = user.enrolled_cohorts.filter(is_active=True).filter(
                 Q(start_date__isnull=True) | Q(start_date__lte=today)
@@ -117,11 +125,10 @@ class CourseGroupListCreateView(SuccessResponseMixin, APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, course_id, *args, **kwargs):
-        from apps.accounts.constants import UserRole
         from apps.lms.services import ContentGateService
 
         course = get_object_or_404(Course, id=course_id, is_deleted=False)
-        if request.user.role == UserRole.STUDENT:
+        if not _is_group_staff(request.user, course_id=course.id):
             if not ContentGateService.get_visible_courses(request.user).filter(pk=course.pk).exists():
                 return self.success_response(data=[])
 
@@ -129,12 +136,18 @@ class CourseGroupListCreateView(SuccessResponseMixin, APIView):
             CourseGroup.objects.filter(course=course, is_deleted=False)
             .select_related("created_by", "course")
             .prefetch_related("members")
-            .annotate(latest_activity=Coalesce(Max("messages__created_at"), "created_at"))
+            .annotate(
+                latest_activity=Coalesce(
+                    Max("messages__created_at", filter=Q(messages__is_deleted=False)),
+                    "updated_at",
+                    "created_at",
+                )
+            )
             .order_by("-latest_activity")
         )
 
-        # Students only see groups they are a member of (or created)
-        if not _is_group_staff(request.user):
+        # Learners only see groups they are a member of (or created)
+        if not _is_group_staff(request.user, course_id=course.id):
             groups = groups.filter(Q(members=request.user) | Q(created_by=request.user)).distinct()
 
         serializer = CourseGroupListSerializer(groups, many=True, context={"request": request})
@@ -142,17 +155,15 @@ class CourseGroupListCreateView(SuccessResponseMixin, APIView):
 
     def post(self, request, course_id, *args, **kwargs):
         from rest_framework.exceptions import PermissionDenied
-        from apps.accounts.constants import UserRole
         from apps.lms.services import ContentGateService
 
         course = get_object_or_404(Course, id=course_id, is_deleted=False)
-        if request.user.role == UserRole.STUDENT:
+        if not _is_group_staff(request.user, course_id=course.id):
             if not ContentGateService.get_visible_courses(request.user).filter(pk=course.pk).exists():
                 raise PermissionDenied("You must be enrolled in an active cohort to create study groups.")
 
         serializer = CourseGroupCreateSerializer(data=request.data)
-        if not serializer.is_valid():
-            return self.validation_error(serializer.errors)
+        serializer.is_valid(raise_exception=True)
 
         validated = serializer.validated_data
         group = CourseGroup.objects.create(
@@ -197,7 +208,7 @@ class CourseGroupDetailView(SuccessResponseMixin, APIView):
             is_deleted=False,
         )
 
-        if not _is_group_staff(request.user):
+        if not _is_group_staff(request.user, course_id=group.course_id):
             is_member = group.members.filter(id=request.user.id).exists() or group.created_by_id == request.user.id
             if not is_member:
                 return self.error_response(
@@ -216,9 +227,7 @@ class CourseGroupDetailView(SuccessResponseMixin, APIView):
             is_deleted=False,
         )
         user = request.user
-        is_tutor_or_admin = getattr(user, "role", None) in [
-            "TUTOR", "SYSTEM_ADMIN", "TRAINING_ADMIN", "BRANCH_ADMIN", "STAFF"
-        ]
+        is_tutor_or_admin = _is_group_staff(user, course_id=group.course_id)
         is_creator = group.created_by_id == user.id
 
         if not (is_tutor_or_admin or is_creator):
@@ -229,8 +238,7 @@ class CourseGroupDetailView(SuccessResponseMixin, APIView):
             )
 
         serializer = CourseGroupUpdateSerializer(group, data=request.data, partial=True)
-        if not serializer.is_valid():
-            return self.validation_error(serializer.errors)
+        serializer.is_valid(raise_exception=True)
 
         serializer.save()
         output = CourseGroupDetailSerializer(group, context={"request": request})
@@ -260,9 +268,7 @@ class CourseGroupMemberManageView(SuccessResponseMixin, APIView):
             is_deleted=False,
         )
         user = request.user
-        is_tutor_or_admin = getattr(user, "role", None) in [
-            "TUTOR", "SYSTEM_ADMIN", "TRAINING_ADMIN", "BRANCH_ADMIN", "STAFF"
-        ]
+        is_tutor_or_admin = _is_group_staff(user, course_id=group.course_id)
         is_creator = group.created_by_id == user.id
         is_member = group.members.filter(id=user.id).exists()
 
@@ -270,7 +276,7 @@ class CourseGroupMemberManageView(SuccessResponseMixin, APIView):
         creator_is_student = (
             creator
             and getattr(creator, "role", None) not in [
-                "TUTOR", "SYSTEM_ADMIN", "TRAINING_ADMIN", "BRANCH_ADMIN", "STAFF"
+                "TUTOR", "SYSTEM_ADMIN", "TRAINING_ADMIN"
             ]
         )
         # If group was created by student, any other member can add another member
@@ -286,8 +292,7 @@ class CourseGroupMemberManageView(SuccessResponseMixin, APIView):
             )
 
         serializer = CourseGroupMemberAddSerializer(data=request.data)
-        if not serializer.is_valid():
-            return self.validation_error(serializer.errors)
+        serializer.is_valid(raise_exception=True)
 
         user_ids = serializer.validated_data.get("user_ids") or []
         single_user_id = serializer.validated_data.get("user_id")
@@ -342,9 +347,7 @@ class CourseGroupMemberManageView(SuccessResponseMixin, APIView):
         target_user = get_object_or_404(User, id=user_id, is_active=True)
 
         is_self = str(user.id) == str(user_id)
-        is_tutor_or_admin = getattr(user, "role", None) in [
-            "TUTOR", "SYSTEM_ADMIN", "TRAINING_ADMIN", "BRANCH_ADMIN", "STAFF"
-        ]
+        is_tutor_or_admin = _is_group_staff(user, course_id=group.course_id)
         is_creator = group.created_by_id == user.id
 
         if not (is_self or is_tutor_or_admin or is_creator):
@@ -389,7 +392,7 @@ class CourseGroupJoinToggleView(SuccessResponseMixin, APIView):
             is_member = False
             msg = "You have left the group."
         else:
-            if not _is_group_staff(user):
+            if not _is_group_staff(user, course_id=group.course_id):
                 return self.error_response(
                     code="PERMISSION_DENIED",
                     message="You can only join a study group when added by an instructor or group member.",
@@ -420,8 +423,7 @@ class CourseGroupMessageCreateView(SuccessResponseMixin, APIView):
         group = get_object_or_404(CourseGroup, id=group_id, is_deleted=False)
 
         serializer = CourseGroupMessageCreateSerializer(data=request.data)
-        if not serializer.is_valid():
-            return self.validation_error(serializer.errors)
+        serializer.is_valid(raise_exception=True)
 
         content = serializer.validated_data["content"].strip()
         if not content:
@@ -431,9 +433,9 @@ class CourseGroupMessageCreateView(SuccessResponseMixin, APIView):
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Only group members or staff/tutors can post messages
+        # Only group members or assigned course staff/tutors can post messages
         is_member = group.members.filter(id=request.user.id).exists() or group.created_by_id == request.user.id
-        if not is_member and not _is_group_staff(request.user):
+        if not is_member and not _is_group_staff(request.user, course_id=group.course_id):
             return self.error_response(
                 code="PERMISSION_DENIED",
                 message="You must be a member of this study group to send messages.",
@@ -478,7 +480,13 @@ class AllCourseGroupsListView(SuccessResponseMixin, APIView):
             CourseGroup.objects.filter(course__in=visible_courses, is_deleted=False)
             .select_related("created_by", "course")
             .prefetch_related("members")
-            .annotate(latest_activity=Coalesce(Max("messages__created_at"), "created_at"))
+            .annotate(
+                latest_activity=Coalesce(
+                    Max("messages__created_at", filter=Q(messages__is_deleted=False)),
+                    "updated_at",
+                    "created_at",
+                )
+            )
             .order_by("-latest_activity")
         )
 
@@ -507,11 +515,11 @@ class AllCourseGroupsListView(SuccessResponseMixin, APIView):
         return self.success_response(data=serializer.data)
 
     def post(self, request, *args, **kwargs):
+        from rest_framework.exceptions import PermissionDenied
         from apps.lms.services import ContentGateService
 
         serializer = CourseGroupCreateSerializer(data=request.data)
-        if not serializer.is_valid():
-            return self.validation_error(serializer.errors)
+        serializer.is_valid(raise_exception=True)
 
         validated = serializer.validated_data
         course_id = validated.get("course_id")
@@ -520,11 +528,15 @@ class AllCourseGroupsListView(SuccessResponseMixin, APIView):
             course = visible_courses.first()
             if not course:
                 return self.error_response(
+                    code="NO_COURSE_AVAILABLE",
                     message="No enrolled course available to create a group.",
                     status_code=status.HTTP_400_BAD_REQUEST,
                 )
         else:
             course = get_object_or_404(Course, id=course_id, is_deleted=False)
+            if not _is_group_staff(request.user, course_id=course.id):
+                if not ContentGateService.get_visible_courses(request.user).filter(pk=course.pk).exists():
+                    raise PermissionDenied("You do not have access to create a study group in this course.")
 
         group = CourseGroup.objects.create(
             course=course,

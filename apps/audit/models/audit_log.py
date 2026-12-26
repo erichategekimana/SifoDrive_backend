@@ -1,18 +1,18 @@
 import hashlib
+import hmac as _hmac
 import json
 import uuid
 
+from django.conf import settings
 from django.db import models
 from django.utils.translation import gettext_lazy as _
 
+from apps.core.utils import get_client_ip
 from .choices import AuditAction, AuditSeverity, SEVERITY_MAP
 
 
 def _extract_ip(request) -> str | None:
-    forwarded = request.META.get("HTTP_X_FORWARDED_FOR")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.META.get("REMOTE_ADDR") or None
+    return get_client_ip(request) or None
 
 
 def _last4(phone: str) -> str:
@@ -21,7 +21,13 @@ def _last4(phone: str) -> str:
 
 
 class AuditLogQuerySet(models.QuerySet):
-    """Read-optimised filters for audit log analysis."""
+    """Read-optimised, append-only queryset for audit log analysis."""
+
+    def update(self, **kwargs):
+        raise RuntimeError("AuditLog records are immutable and cannot be bulk-updated.")
+
+    def delete(self):
+        raise RuntimeError("AuditLog records are immutable and cannot be bulk-deleted.")
 
     def by_action(self, *actions: str):
         return self.filter(action__in=actions)
@@ -272,14 +278,15 @@ class AuditLog(models.Model):
 
     def save(self, *args, **kwargs):
         """
-        Enforce INSERT-only semantics.
+        Enforce INSERT-only semantics without an extra SELECT EXISTS round-trip.
         Raises RuntimeError if called on an already-saved record.
         """
-        if self.pk and AuditLog.objects.filter(pk=self.pk).exists():
+        if not self._state.adding:
             raise RuntimeError(
                 "AuditLog records are immutable. "
                 "Attempted to update an existing record (pk=%s)." % self.pk
             )
+        kwargs["force_insert"] = True
         super().save(*args, **kwargs)
 
     def delete(self, *args, **kwargs):
@@ -316,13 +323,29 @@ class AuditLog(models.Model):
         canonical = json.dumps(payload, sort_keys=True, ensure_ascii=True)
         return canonical
 
+    def _audit_hmac_key(self) -> bytes:
+        secret = getattr(settings, "AUDIT_LOG_SIGNING_KEY", "") or getattr(settings, "SECRET_KEY", "")
+        return hashlib.sha256(f"sifo-audit-hmac:{secret}".encode("utf-8")).digest()
+
     def compute_hash(self) -> str:
-        """Compute the SHA-256 hash of this record's canonical content."""
+        """Compute keyed HMAC-SHA256 of this record's canonical content."""
+        return _hmac.new(
+            self._audit_hmac_key(),
+            self._canonical_content().encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+    def _legacy_compute_hash(self) -> str:
+        """Legacy unkeyed SHA-256 hash retained only to verify historical records."""
         return hashlib.sha256(self._canonical_content().encode("utf-8")).hexdigest()
 
     def verify_hash(self) -> bool:
         """
-        Return True if the stored hash matches the recomputed hash.
-        False means the record was tampered with after creation.
+        Return True if the stored hash matches the recomputed HMAC-SHA256
+        (or legacy SHA-256 for pre-hardening records).
         """
-        return self.record_hash == self.compute_hash()
+        if not self.record_hash:
+            return False
+        return _hmac.compare_digest(self.record_hash, self.compute_hash()) or _hmac.compare_digest(
+            self.record_hash, self._legacy_compute_hash()
+        )

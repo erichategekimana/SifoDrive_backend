@@ -4,6 +4,7 @@ apps/lms/views/cohort_material_views.py
 Views for Tutors managing cohort-specific module releases and quiz scheduling.
 """
 
+from django.db import models
 from rest_framework import status
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.views import APIView
@@ -57,11 +58,12 @@ class TutorAssignedCohortsListView(SuccessResponseMixin, APIView):
     permission_classes = [IsStaffOrAdmin]
 
     def get(self, request):
+        from django.db.models import Count
         user = request.user
         if user.role in (UserRole.SYSTEM_ADMIN, UserRole.TRAINING_ADMIN) or user.is_superuser:
-            cohorts = Cohort.objects.filter(is_active=True).order_by("-start_date")
+            cohorts = Cohort.objects.filter(is_active=True).annotate(_student_count=Count("students", distinct=True)).order_by("-start_date")
         else:
-            cohorts = user.assigned_cohorts.filter(is_active=True).order_by("-start_date")
+            cohorts = user.assigned_cohorts.filter(is_active=True).annotate(_student_count=Count("students", distinct=True)).order_by("-start_date")
 
         data = [
             {
@@ -70,7 +72,7 @@ class TutorAssignedCohortsListView(SuccessResponseMixin, APIView):
                 "code": c.code,
                 "identifier": c.identifier or "",
                 "status": c.status,
-                "student_count": c.students.count(),
+                "student_count": c._student_count,
                 "max_capacity": c.max_capacity,
                 "schedule_description": c.schedule_description or "",
                 "start_date": c.start_date,
@@ -123,18 +125,23 @@ class TutorCohortCoursesListView(SuccessResponseMixin, APIView):
         cohort = _get_cohort_and_validate_access(cohort_id, request.user)
         user = request.user
 
+        from django.db.models import Count, Q
         if user.role in (UserRole.SYSTEM_ADMIN, UserRole.TRAINING_ADMIN) or user.is_superuser:
             cohort_tutors = cohort.assigned_tutors.all()
             courses = Course.objects.filter(
                 tutor_assignments__tutor__in=cohort_tutors,
                 tutor_assignments__is_active=True,
                 is_deleted=False,
+            ).select_related("curriculum").annotate(
+                _module_count=Count("modules", filter=Q(modules__is_deleted=False), distinct=True)
             ).distinct()
         else:
             courses = Course.objects.filter(
                 tutor_assignments__tutor=user,
                 tutor_assignments__is_active=True,
                 is_deleted=False,
+            ).select_related("curriculum").annotate(
+                _module_count=Count("modules", filter=Q(modules__is_deleted=False), distinct=True)
             ).distinct()
 
         data = [
@@ -146,7 +153,7 @@ class TutorCohortCoursesListView(SuccessResponseMixin, APIView):
                 "curriculum_id": str(c.curriculum_id) if c.curriculum_id else None,
                 "curriculum_title": c.curriculum.title if c.curriculum else "",
                 "is_published": c.is_published,
-                "module_count": c.modules.filter(is_deleted=False).count(),
+                "module_count": c._module_count,
             }
             for c in courses
         ]
@@ -167,10 +174,15 @@ class TutorCohortModulesView(SuccessResponseMixin, APIView):
         except Course.DoesNotExist:
             raise NotFound("Course not found.")
 
-        modules_qs = course.modules.filter(is_deleted=False).order_by("sort_order")
+        from django.db.models import Count, Q
+        modules_qs = (
+            course.modules.filter(is_deleted=False)
+            .annotate(_lessons_count=Count("lessons", filter=Q(lessons__is_deleted=False), distinct=True))
+            .order_by("sort_order")
+        )
         if not _is_admin(request.user):
             modules_qs = modules_qs.filter(is_published=True)
-        modules = modules_qs
+        modules = list(modules_qs)
         releases = {
             r.module_id: r
             for r in CohortModuleRelease.objects.filter(cohort=cohort, module__in=modules)
@@ -197,7 +209,7 @@ class TutorCohortModulesView(SuccessResponseMixin, APIView):
                 "is_published_to_cohort": is_published,
                 "is_locked_for_cohort": is_locked,
                 "unlock_date": rel.unlock_date if rel else None,
-                "lessons_count": m.lessons.filter(is_deleted=False).count(),
+                "lessons_count": m._lessons_count,
             })
 
         return self.success_response(data=results)
@@ -444,12 +456,18 @@ class TutorApproachingDeadlinesView(SuccessResponseMixin, APIView):
 
         items = []
 
+        from django.db.models import Count, Q
+
         # 1. Activities with deadlines
         activities = (
             CohortActivity.objects.filter(
                 cohort_id__in=cohort_ids, is_deleted=False, is_published=True, due_date__isnull=False
             )
             .select_related("cohort", "course")
+            .annotate(
+                _submission_count=Count("submissions", distinct=True),
+                _graded_count=Count("submissions", filter=Q(submissions__status="GRADED"), distinct=True),
+            )
             .order_by("due_date")
         )
 
@@ -462,8 +480,8 @@ class TutorApproachingDeadlinesView(SuccessResponseMixin, APIView):
                 "cohort_identifier": getattr(act.cohort, "identifier", "") if act.cohort else "",
                 "course_title": act.course.title if act.course else "",
                 "due_date": act.due_date.isoformat() if act.due_date else None,
-                "submission_count": act.submissions.count(),
-                "graded_count": act.submissions.filter(status="GRADED").count(),
+                "submission_count": act._submission_count,
+                "graded_count": act._graded_count,
             })
 
         # 2. Quiz schedules with deadlines
@@ -475,19 +493,36 @@ class TutorApproachingDeadlinesView(SuccessResponseMixin, APIView):
         if request.user.is_authenticated and request.user.role in (UserRole.STUDENT, UserRole.GUEST):
             quiz_filter["is_locked"] = False
 
-        quiz_schedules = (
+        quiz_schedules = list(
             CohortQuizSchedule.objects.filter(**quiz_filter)
             .select_related("cohort", "quiz", "quiz__course")
             .order_by("deadline")
         )
 
+        from collections import defaultdict
         from apps.lms.models import QuizSubmission
+
+        sched_quiz_ids = {qs.quiz_id for qs in quiz_schedules if qs.quiz_id}
+        cohort_student_map = defaultdict(set)
+        if sched_quiz_ids and cohort_ids:
+            for cid, sid in Cohort.students.through.objects.filter(cohort_id__in=cohort_ids).values_list("cohort_id", "user_id"):
+                cohort_student_map[cid].add(sid)
+
+        subs_by_quiz = defaultdict(list)
+        if sched_quiz_ids:
+            for sub_id, qid, scid, sid, graded_at, is_auto in QuizSubmission.objects.filter(
+                quiz_id__in=sched_quiz_ids
+            ).values_list("id", "quiz_id", "cohort_id", "student_id", "graded_at", "is_auto_graded"):
+                subs_by_quiz[qid].append((sub_id, scid, sid, bool(graded_at is not None or is_auto)))
 
         for qs in quiz_schedules:
             effective_deadline = qs.extended_deadline or qs.deadline
-            sub_qs = QuizSubmission.objects.filter(quiz=qs.quiz).filter(
-                models.Q(cohort=qs.cohort) | models.Q(student__enrolled_cohorts=qs.cohort)
-            ).distinct()
+            c_students = cohort_student_map.get(qs.cohort_id, set())
+            matched = [
+                is_graded
+                for (_, scid, sid, is_graded) in subs_by_quiz.get(qs.quiz_id, ())
+                if scid == qs.cohort_id or sid in c_students
+            ]
             items.append({
                 "id": str(qs.id),
                 "type": "QUIZ",
@@ -498,10 +533,8 @@ class TutorApproachingDeadlinesView(SuccessResponseMixin, APIView):
                 "due_date": effective_deadline.isoformat() if effective_deadline else None,
                 "extended_deadline": qs.extended_deadline.isoformat() if qs.extended_deadline else None,
                 "is_extended": bool(qs.extended_deadline),
-                "submission_count": sub_qs.count(),
-                "graded_count": sub_qs.filter(
-                    models.Q(graded_at__isnull=False) | models.Q(is_auto_graded=True)
-                ).count(),
+                "submission_count": len(matched),
+                "graded_count": sum(1 for g in matched if g),
             })
 
         # Sort all items chronologically by due_date

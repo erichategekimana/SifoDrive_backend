@@ -121,7 +121,7 @@ class TrafficQuestionViewSet(viewsets.ReadOnlyModelViewSet):
 
     queryset = TrafficQuestion.objects.prefetch_related("related_articles").order_by("question_number")
     serializer_class = TrafficQuestionSerializer
-    permission_classes = [permissions.AllowAny]
+    permission_classes = [permissions.IsAuthenticated]
     filter_backends = [filters.SearchFilter]
     search_fields = ["question_text_rw", "question_text_en", "question_text_fr"]
 

@@ -31,6 +31,35 @@ class SMSNotification(BaseModel):
         related_name="sms_logs",
         verbose_name=_("Parent Notification"),
     )
+    api_client = models.ForeignKey(
+        "notifications.SMSApiClient",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="sms_logs",
+        verbose_name=_("External API Client"),
+    )
+    source_app = models.CharField(
+        _("Source App"),
+        max_length=100,
+        default="SifoDrive",
+        db_index=True,
+        help_text=_("Originating application (e.g. SifoDrive or external Sifo Group app name)"),
+    )
+    external_reference = models.CharField(
+        _("External Reference"),
+        max_length=120,
+        blank=True,
+        db_index=True,
+        help_text=_("Optional reference ID supplied by calling app"),
+    )
+    idempotency_key = models.CharField(
+        _("Idempotency Key"),
+        max_length=120,
+        blank=True,
+        db_index=True,
+        help_text=_("Optional deduplication key to prevent duplicate sends on retry"),
+    )
     recipient_phone = models.CharField(
         _("Recipient Phone"),
         max_length=25,
@@ -102,6 +131,8 @@ class SMSNotification(BaseModel):
         indexes = [
             models.Index(fields=["recipient_phone", "-created_at"], name="sms_phone_created_idx"),
             models.Index(fields=["status", "-created_at"], name="sms_status_created_idx"),
+            models.Index(fields=["api_client", "idempotency_key"], name="sms_client_idemp_idx"),
+            models.Index(fields=["source_app", "-created_at"], name="sms_source_created_idx"),
         ]
 
     def __str__(self):
@@ -111,8 +142,9 @@ class SMSNotification(BaseModel):
         self.status = "SENT"
         self.provider_message_id = message_id or ""
         self.provider_response = raw_response
+        self.error_message = ""
         self.sent_at = timezone.now()
-        self.save(update_fields=["status", "provider_message_id", "provider_response", "sent_at", "updated_at"])
+        self.save(update_fields=["status", "provider_message_id", "provider_response", "error_message", "sent_at", "updated_at"])
 
     def mark_failed(self, error: str, raw_response: Optional[Dict[str, Any]] = None) -> None:
         self.status = "FAILED"

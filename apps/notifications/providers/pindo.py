@@ -80,7 +80,10 @@ class PindoSMSProvider(BaseSMSProvider):
                 headers=headers,
                 timeout=12.0,
             )
-            raw_data = response.json() if response.content else {}
+            try:
+                raw_data = response.json() if response.content else {}
+            except ValueError:
+                raw_data = {"raw_text": response.text[:500]}
 
             if response.status_code in (200, 201):
                 msg_id = str(
@@ -134,11 +137,22 @@ class PindoSMSProvider(BaseSMSProvider):
         """
         Operational health check against Pindo API.
         """
+        sender_id = getattr(settings, "SMS_SENDER_ID", "PindoTest")
+        sender_warning = (
+            "Sender ID 'PindoTest' is rejected by Pindo for Rwanda (+250) numbers. Update SMS_SENDER_ID once approved."
+            if (sender_id or "").strip().lower() == "pindotest"
+            else None
+        )
+
         if not self.api_token:
             return {
                 "connected": False,
+                "token_configured": False,
                 "provider": "PINDO",
                 "endpoint": self.endpoint_url,
+                "send_endpoint": self.endpoint_url,
+                "sender_id": sender_id,
+                "warning": sender_warning,
                 "error": "API token missing",
             }
 
@@ -151,27 +165,41 @@ class PindoSMSProvider(BaseSMSProvider):
         try:
             resp = requests.get(check_url, headers=headers, timeout=6.0)
             if resp.status_code == 200:
-                data = resp.json() if resp.content else {}
                 return {
                     "connected": True,
+                    "token_configured": True,
                     "provider": "PINDO",
                     "status_code": resp.status_code,
                     "endpoint": check_url,
-                    "sender_id": getattr(settings, "SMS_SENDER_ID", "PindoTest"),
-                    "message": "Pindo Gateway connected and authenticated.",
+                    "send_endpoint": self.endpoint_url,
+                    "sender_id": sender_id,
+                    "warning": sender_warning,
+                    "message": (
+                        "Pindo Gateway authenticated, but live Rwanda sends require an approved Sender ID."
+                        if sender_warning
+                        else "Pindo Gateway connected and authenticated."
+                    ),
                 }
             else:
                 return {
                     "connected": False,
+                    "token_configured": True,
                     "provider": "PINDO",
                     "status_code": resp.status_code,
                     "endpoint": self.endpoint_url,
-                    "error": f"HTTP {resp.status_code}: {resp.text}",
+                    "send_endpoint": self.endpoint_url,
+                    "sender_id": sender_id,
+                    "warning": sender_warning,
+                    "error": f"HTTP {resp.status_code}: {resp.text[:300]}",
                 }
         except Exception as exc:
             return {
                 "connected": False,
+                "token_configured": True,
                 "provider": "PINDO",
                 "endpoint": self.endpoint_url,
+                "send_endpoint": self.endpoint_url,
+                "sender_id": sender_id,
+                "warning": sender_warning,
                 "error": str(exc),
             }

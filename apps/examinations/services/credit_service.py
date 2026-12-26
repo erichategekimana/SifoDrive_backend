@@ -26,29 +26,37 @@ class ExamCreditService:
 
     CANDIDATE_ACCESS_SALT = "sifo-candidate-access-salt-v1"
     CANDIDATE_ACCESS_MAX_AGE = 60 * 60 * 5  # 5 hours valid
+    AGENT_CANDIDATE_ACCESS_MAX_AGE = 180  # 3 minutes when issued by an agent
 
     @classmethod
-    def generate_candidate_access_token(cls, phone_or_id: str) -> str:
+    def generate_candidate_access_token(cls, phone_or_id: str, issued_by_agent: bool = False) -> str:
         """Issues a cryptographically signed, tamper-proof access token for a candidate."""
         from django.core import signing
         key = cls.normalize_identifier(phone_or_id)
         payload = {
             "sub": key,
             "type": "candidate_access",
+            "by_agent": bool(issued_by_agent),
             "iat": timezone.now().isoformat(),
         }
         return signing.dumps(payload, salt=cls.CANDIDATE_ACCESS_SALT)
 
     @classmethod
-    def verify_candidate_access_token(cls, token: Optional[str], expected_phone: Optional[str] = None) -> bool:
-        """Verifies if the provided candidate access token is cryptographically authentic and not expired."""
+    def decode_candidate_access_token(cls, token: Optional[str], expected_phone: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Decodes and validates candidate access token, enforcing 3-min TTL if issued by an agent."""
         from django.core import signing
         if not token or not isinstance(token, str):
-            return False
+            return None
         try:
             payload = signing.loads(token.strip(), salt=cls.CANDIDATE_ACCESS_SALT, max_age=cls.CANDIDATE_ACCESS_MAX_AGE)
             if not isinstance(payload, dict) or payload.get("type") != "candidate_access":
-                return False
+                return None
+            if payload.get("by_agent"):
+                payload = signing.loads(
+                    token.strip(),
+                    salt=cls.CANDIDATE_ACCESS_SALT,
+                    max_age=cls.AGENT_CANDIDATE_ACCESS_MAX_AGE,
+                )
             if expected_phone:
                 expected_key = cls.normalize_identifier(expected_phone)
                 token_phone = cls.normalize_identifier(payload.get("sub", ""))
@@ -56,10 +64,15 @@ class ExamCreditService:
                     clean_expected = "".join(ch for ch in expected_key if ch.isdigit())[-9:]
                     clean_token = "".join(ch for ch in token_phone if ch.isdigit())[-9:]
                     if not clean_expected or clean_expected != clean_token:
-                        return False
-            return True
+                        return None
+            return payload
         except Exception:
-            return False
+            return None
+
+    @classmethod
+    def verify_candidate_access_token(cls, token: Optional[str], expected_phone: Optional[str] = None) -> bool:
+        """Verifies if the provided candidate access token is cryptographically authentic and not expired."""
+        return cls.decode_candidate_access_token(token, expected_phone) is not None
 
     PACKAGES = {
         "BASIC": {
@@ -116,11 +129,14 @@ class ExamCreditService:
             "name_kinyarwanda": "Exam",
             "name_french": "Exam",
             "credits": 9999,
-            "min_exams": 1,
-            "max_exams": 1,
+            "min_exams": 0,
+            "max_exams": 999999,
             "default_exams": 1,
             "price_per_exam_rwf": 50000,
             "price_rwf": 50000,
+            "weekly_price_rwf": 15000,
+            "monthly_price_rwf": 50000,
+            "annual_price_rwf": 500000,
             "badge": "Enterprise",
             "is_active": True,
             "isActive": True,
@@ -278,6 +294,25 @@ class ExamCreditService:
         ]
 
     @classmethod
+    def _ledger_lock(cls):
+        """Process-safe exclusive file lock protecting JSON credit & payment ledgers."""
+        import contextlib
+        import fcntl
+
+        @contextlib.contextmanager
+        def _ctx():
+            lock_path = f"{CREDITS_FILE}.lock"
+            os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+            with open(lock_path, "a+") as lock_file:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+        return _ctx()
+
+    @classmethod
     def _load_ledger(cls) -> Dict[str, Any]:
         if not os.path.exists(CREDITS_FILE):
             return {}
@@ -324,6 +359,8 @@ class ExamCreditService:
     @classmethod
     def normalize_identifier(cls, phone_or_id: str) -> str:
         clean = (phone_or_id or "").strip()
+        if "@" in clean:
+            return clean.lower()
         # Strip spaces and formatting
         return clean.replace(" ", "").replace("-", "")
 
@@ -451,12 +488,40 @@ class ExamCreditService:
         is_registered = bool(has_activity or is_user or candidate_name)
         credits_count = record.get("credits", 0) if record else 0
 
+        is_enterprise = False
+        is_unlimited = False
+        enterprise_name = ""
+        membership_expires_at = None
+        membership_duration = ""
+        try:
+            from apps.accounts.models.enterprise import EnterpriseRegistration
+            from apps.examinations.models.enterprise_membership import EnterpriseExamMembership
+
+            ent_reg = EnterpriseRegistration.find_by_identifier(key)
+            if ent_reg:
+                is_registered = True
+                enterprise_name = ent_reg.institution_name
+                membership = EnterpriseExamMembership.get_active_for_identifier(key)
+                if membership:
+                    is_enterprise = True
+                    is_unlimited = True
+                    membership_expires_at = membership.expires_at.isoformat()
+                    membership_duration = membership.plan_duration
+                    candidate_name = ent_reg.institution_name
+        except Exception:
+            pass
+
         return {
             "identifier": key,
             "is_registered": is_registered,
             "full_name": candidate_name,
             "candidate_name": candidate_name,
             "credits": credits_count,
+            "is_enterprise": is_enterprise,
+            "is_unlimited": is_unlimited,
+            "enterprise_name": enterprise_name,
+            "membership_expires_at": membership_expires_at,
+            "membership_duration": membership_duration,
             "total_purchased": record.get("total_purchased", 0) if record else 0,
             "total_consumed": record.get("total_consumed", 0) if record else 0,
             "last_purchased_at": record.get("last_purchased_at") if record else None,
@@ -606,6 +671,7 @@ class ExamCreditService:
         exam_count: Optional[int] = None,
         full_name: str = "",
         user: Optional[Any] = None,
+        enterprise_duration: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Initiates real MoMo RequestToPay via MTN MoMo Collection API.
@@ -651,7 +717,37 @@ class ExamCreditService:
         else:
             raise ValueError(f"Unknown package key '{package_key}'. Available: {list(cls.PACKAGES.keys())}")
 
-        if exam_count is not None and exam_count > 0:
+        enterprise_id = ""
+        enterprise_name = ""
+        ent_duration = ""
+
+        if tier_key == "ENTERPRISE":
+            from apps.accounts.constants import CommissionServiceType, UserRole
+            from apps.accounts.models.enterprise import EnterpriseRegistration
+            from apps.accounts.services.agent_service import AgentService
+
+            if not user or not getattr(user, "is_authenticated", False) or getattr(user, "role", None) != UserRole.AGENT:
+                raise ValueError("The Enterprise plan can only be purchased by an approved Sifo Drive Agent.")
+            AgentService.validate_active_agent(user, CommissionServiceType.EXAM_PURCHASE)
+
+            ent_reg = EnterpriseRegistration.find_by_identifier(phone_number)
+            if not ent_reg:
+                raise ValueError(
+                    "Enterprise must be registered first via 'Register Your Institution or School' before purchasing an Enterprise plan."
+                )
+
+            ent_duration = (enterprise_duration or "MONTHLY").strip().upper()
+            if ent_duration not in ("WEEKLY", "MONTHLY", "ANNUAL"):
+                ent_duration = "MONTHLY"
+
+            default_ent_prices = {"WEEKLY": 15000, "MONTHLY": 50000, "ANNUAL": 500000}
+            field_name = f"{ent_duration.lower()}_price_rwf"
+            price_rwf = int((pkg or {}).get(field_name) or default_ent_prices[ent_duration])
+            count = 1
+            enterprise_id = str(ent_reg.id)
+            enterprise_name = ent_reg.institution_name
+            full_name = enterprise_name
+        elif exam_count is not None and exam_count > 0:
             count = max(min_c, min(exam_count, max_c)) if min_c and max_c else exam_count
             price_rwf = count * rate
         else:
@@ -664,14 +760,15 @@ class ExamCreditService:
 
         key = cls.normalize_identifier(phone_number)
         if not key:
-            raise ValueError("Phone number is required to receive exam credits.")
+            raise ValueError("Phone number or email is required to receive exam credits.")
 
-        if full_name:
+        if full_name and tier_key != "ENTERPRISE":
             cls.record_candidate_identity(key, full_name)
 
         clean_paying = cls.normalize_identifier(paying_number) or key
-        package_name = f"{count} Exam" if count == 1 else f"{count} Exams"
+        package_name = f"Enterprise ({ent_duration.title()})" if tier_key == "ENTERPRISE" else (f"{count} Exam" if count == 1 else f"{count} Exams")
         external_id = f"SIFO-{uuid.uuid4().hex[:8].upper()}"
+        agent_id = str(user.id) if user and getattr(user, "role", None) == "AGENT" else None
 
         # Trigger MTN MoMo RequestToPay and record pending transaction in PostgreSQL
         momo_res = PaymentService.initiate_momo_charge(
@@ -685,7 +782,13 @@ class ExamCreditService:
             credits_added=count,
             user=user,
             fee_type="PRACTICE_EXAM_CREDITS",
-            metadata={"full_name": full_name or "", "exam_count": count},
+            metadata={
+                "full_name": full_name or "",
+                "exam_count": count,
+                "agent_id": agent_id,
+                "enterprise_id": enterprise_id,
+                "enterprise_duration": ent_duration,
+            },
         )
 
         ref_id = momo_res["reference_id"]
@@ -700,6 +803,10 @@ class ExamCreditService:
             "paying_number": clean_paying,
             "full_name": full_name or "",
             "user_id": str(getattr(user, "id", "")) if user else None,
+            "agent_id": agent_id,
+            "enterprise_id": enterprise_id,
+            "enterprise_name": enterprise_name,
+            "enterprise_duration": ent_duration,
             "package_key": tier_key,
             "package_name": package_name,
             "credits": count,
@@ -732,6 +839,21 @@ class ExamCreditService:
         Used by both live status polling and asynchronous webhooks.
         """
         ref = str(reference_id)
+        with cls._ledger_lock():
+            return cls._fulfill_successful_momo_payment_locked(
+                reference_id=ref,
+                financial_transaction_id=financial_transaction_id,
+                webhook_payload=webhook_payload,
+            )
+
+    @classmethod
+    def _fulfill_successful_momo_payment_locked(
+        cls,
+        reference_id: str,
+        financial_transaction_id: Optional[str] = None,
+        webhook_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        ref = str(reference_id)
         pending = cls._load_pending_payments()
         record_info = pending.get(ref)
 
@@ -760,13 +882,18 @@ class ExamCreditService:
         if record_info.get("status") == "COMPLETED":
             ledger = cls._load_ledger()
             rec = ledger.get(record_info["recipient_phone"], {})
+            by_agent = bool(record_info.get("agent_id"))
             return {
                 "reference_id": ref,
                 "status": "SUCCESSFUL",
                 "credits_added": record_info["credits"],
                 "current_balance": rec.get("credits", 0),
+                "is_enterprise": record_info.get("package_key") == "ENTERPRISE",
+                "is_unlimited": record_info.get("package_key") == "ENTERPRISE",
+                "enterprise_name": record_info.get("enterprise_name", ""),
                 "amount_rwf": record_info["amount_rwf"],
-                "access_token": cls.generate_candidate_access_token(record_info["recipient_phone"]),
+                "access_token": cls.generate_candidate_access_token(record_info["recipient_phone"], issued_by_agent=by_agent),
+                "session_ttl_seconds": cls.AGENT_CANDIDATE_ACCESS_MAX_AGE if by_agent else cls.CANDIDATE_ACCESS_MAX_AGE,
                 "message": "Payment confirmed! Your exam credits are ready.",
             }
 
@@ -777,46 +904,91 @@ class ExamCreditService:
         clean_paying = record_info["paying_number"]
         tier_key = record_info["package_key"]
         package_name = record_info["package_name"]
+        agent_id = record_info.get("agent_id")
+        ent_id = record_info.get("enterprise_id")
+        ent_duration = record_info.get("enterprise_duration", "")
         now = timezone.now()
         tx_id = f"MOMO-{ref[:8].upper()}"
 
-        ledger = cls._load_ledger()
-        rec = ledger.setdefault(key, {
-            "phone_number": key,
-            "user_id": record_info.get("user_id"),
-            "credits": 0,
-            "total_purchased": 0,
-            "total_consumed": 0,
-            "transactions": [],
-        })
-        if record_info.get("full_name"):
-            rec["full_name"] = str(record_info["full_name"]).strip()
+        agent_user = None
+        if agent_id:
+            try:
+                from apps.accounts.models import User
+                agent_user = User.objects.filter(id=agent_id).first()
+            except Exception:
+                agent_user = None
 
-        rec["credits"] += count
-        rec["total_purchased"] += count
-        rec["last_purchased_at"] = now.isoformat()
+        is_enterprise = tier_key == "ENTERPRISE" and bool(ent_id)
+        membership_expires_at = None
+        current_balance = 0
 
-        tx_entry = {
-            "tx_id": tx_id,
-            "reference_id": ref,
-            "financial_transaction_id": financial_transaction_id,
-            "package": tier_key,
-            "package_name": package_name,
-            "credits_added": count,
-            "amount_rwf": price_rwf,
-            "paying_number": clean_paying,
-            "recipient_phone": key,
-            "status": "COMPLETED",
-            "created_at": now.isoformat(),
-        }
-        rec.setdefault("transactions", []).append(tx_entry)
+        if is_enterprise:
+            from apps.accounts.models.enterprise import EnterpriseRegistration
+            from apps.examinations.models.enterprise_membership import EnterpriseExamMembership
 
-        # Map user_id if present
-        u_id = record_info.get("user_id")
-        if u_id and u_id != key:
-            ledger[u_id] = rec
+            ent_reg = EnterpriseRegistration.objects.filter(id=ent_id).first()
+            if ent_reg:
+                membership = EnterpriseExamMembership.grant_or_extend(
+                    enterprise=ent_reg,
+                    duration=ent_duration,
+                    agent_user=agent_user,
+                    reference_id=ref,
+                )
+                membership_expires_at = membership.expires_at.isoformat()
+        else:
+            ledger = cls._load_ledger()
+            rec = ledger.setdefault(key, {
+                "phone_number": key,
+                "user_id": record_info.get("user_id"),
+                "credits": 0,
+                "total_purchased": 0,
+                "total_consumed": 0,
+                "transactions": [],
+            })
+            if record_info.get("full_name"):
+                rec["full_name"] = str(record_info["full_name"]).strip()
 
-        cls._save_ledger(ledger)
+            rec["credits"] += count
+            rec["total_purchased"] += count
+            rec["last_purchased_at"] = now.isoformat()
+
+            tx_entry = {
+                "tx_id": tx_id,
+                "reference_id": ref,
+                "financial_transaction_id": financial_transaction_id,
+                "package": tier_key,
+                "package_name": package_name,
+                "credits_added": count,
+                "amount_rwf": price_rwf,
+                "paying_number": clean_paying,
+                "recipient_phone": key,
+                "status": "COMPLETED",
+                "created_at": now.isoformat(),
+            }
+            rec.setdefault("transactions", []).append(tx_entry)
+
+            # Map user_id if present
+            u_id = record_info.get("user_id")
+            if u_id and u_id != key:
+                ledger[u_id] = rec
+
+            cls._save_ledger(ledger)
+            current_balance = rec["credits"]
+
+        if agent_user:
+            from apps.accounts.constants import CommissionServiceType
+            from apps.accounts.services.agent_service import AgentService
+            AgentService.try_record_public_service_commission(
+                user=agent_user,
+                service_type=CommissionServiceType.EXAM_PURCHASE,
+                service_reference=ref,
+                amount_paid_by_client=price_rwf,
+                exam_count=count,
+                enterprise_duration=ent_duration,
+                client_name=record_info.get("enterprise_name") or record_info.get("full_name") or "",
+                client_phone=key,
+                notes=f"Exam purchase ({package_name}) for {key}",
+            )
 
         # Mark pending as COMPLETED
         record_info["status"] = "COMPLETED"
@@ -827,21 +999,28 @@ class ExamCreditService:
             record_info["webhook_payload"] = webhook_payload
         cls._save_pending_payments(pending)
 
+        from apps.core.utils import PhoneNumberUtils
         logger.info(
-            "Fulfilled MoMo purchase: %d credits added to %s (ref: %s, amount: %d RWF)",
-            count, key, ref, price_rwf
+            "Fulfilled MoMo purchase: %s for %s (ref: %s, amount: %d RWF)",
+            package_name, PhoneNumberUtils.obfuscate(key), ref, price_rwf
         )
 
+        by_agent = bool(agent_id)
         return {
             "reference_id": ref,
             "status": "SUCCESSFUL",
             "credits_added": count,
-            "current_balance": rec["credits"],
+            "current_balance": current_balance,
+            "is_enterprise": is_enterprise,
+            "is_unlimited": is_enterprise,
+            "enterprise_name": record_info.get("enterprise_name", ""),
+            "membership_expires_at": membership_expires_at,
             "amount_rwf": price_rwf,
             "tx_id": tx_id,
             "financial_transaction_id": financial_transaction_id,
-            "access_token": cls.generate_candidate_access_token(key),
-            "message": f"Payment of {price_rwf:,} RWF confirmed! {count} exam credits have been added.",
+            "access_token": cls.generate_candidate_access_token(key, issued_by_agent=by_agent),
+            "session_ttl_seconds": cls.AGENT_CANDIDATE_ACCESS_MAX_AGE if by_agent else cls.CANDIDATE_ACCESS_MAX_AGE,
+            "message": f"Payment of {price_rwf:,} RWF confirmed!",
         }
 
     @classmethod
@@ -852,6 +1031,21 @@ class ExamCreditService:
         webhook_payload: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Marks a pending payment as FAILED."""
+        ref = str(reference_id)
+        with cls._ledger_lock():
+            return cls._fulfill_successful_momo_payment_locked(
+                reference_id=ref,
+                financial_transaction_id=financial_transaction_id,
+                webhook_payload=webhook_payload,
+            )
+
+    @classmethod
+    def _fulfill_successful_momo_payment_locked(
+        cls,
+        reference_id: str,
+        financial_transaction_id: Optional[str] = None,
+        webhook_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         ref = str(reference_id)
         pending = cls._load_pending_payments()
         record_info = pending.get(ref)
@@ -878,6 +1072,21 @@ class ExamCreditService:
         """
         from apps.payments.services.payment_service import PaymentService
 
+        ref = str(reference_id)
+        with cls._ledger_lock():
+            return cls._fulfill_successful_momo_payment_locked(
+                reference_id=ref,
+                financial_transaction_id=financial_transaction_id,
+                webhook_payload=webhook_payload,
+            )
+
+    @classmethod
+    def _fulfill_successful_momo_payment_locked(
+        cls,
+        reference_id: str,
+        financial_transaction_id: Optional[str] = None,
+        webhook_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         ref = str(reference_id)
         pending = cls._load_pending_payments()
         record_info = pending.get(ref)
@@ -950,19 +1159,22 @@ class ExamCreditService:
     @classmethod
     def consume_credit(cls, phone_or_id: str) -> bool:
         """
-        Consumes 1 exam credit upon launching an exam attempt.
+        Atomically consumes 1 exam credit under an exclusive file lock upon launching an exam attempt.
         """
+        from apps.core.utils import PhoneNumberUtils
         key = cls.normalize_identifier(phone_or_id)
-        ledger = cls._load_ledger()
-        record = ledger.get(key)
-        if not record or record.get("credits", 0) < 1:
-            return False
+        with cls._ledger_lock():
+            ledger = cls._load_ledger()
+            record = ledger.get(key)
+            if not record or record.get("credits", 0) < 1:
+                return False
 
-        record["credits"] -= 1
-        record["total_consumed"] = record.get("total_consumed", 0) + 1
-        record["updated_at"] = timezone.now().isoformat()
-        cls._save_ledger(ledger)
-        logger.info("Consumed 1 exam credit for %s. Remaining: %d", key, record["credits"])
+            record["credits"] -= 1
+            record["total_consumed"] = record.get("total_consumed", 0) + 1
+            record["updated_at"] = timezone.now().isoformat()
+            cls._save_ledger(ledger)
+            remaining = record["credits"]
+        logger.info("Consumed 1 exam credit for %s. Remaining: %d", PhoneNumberUtils.obfuscate(key), remaining)
         return True
 
     @classmethod

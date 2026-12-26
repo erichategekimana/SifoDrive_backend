@@ -121,14 +121,12 @@ class HelpTicketCreateSerializer(serializers.ModelSerializer):
     def validate_attachment(self, file_obj):
         if not file_obj:
             return file_obj
-        ext = os.path.splitext(file_obj.name or "")[1].lower()
-        if ext not in self.ALLOWED_EXTENSIONS:
-            raise serializers.ValidationError(
-                "Only PDF and image files (.pdf, .png, .jpg, .jpeg, .webp) are allowed."
-            )
-        if file_obj.size > self.MAX_FILE_BYTES:
-            raise serializers.ValidationError("Attachment must be 10 MB or smaller.")
-        return file_obj
+        from apps.core.validators import validate_uploaded_file
+        return validate_uploaded_file(
+            file_obj,
+            allowed_extensions=self.ALLOWED_EXTENSIONS,
+            max_size_bytes=self.MAX_FILE_BYTES,
+        )
 
 
 class HelpTicketResolveSerializer(serializers.Serializer):
@@ -165,15 +163,75 @@ class SupportAssignableUserSerializer(serializers.Serializer):
     email = serializers.CharField(allow_blank=True, default="")
 
 
+def is_system_admin_user(user) -> bool:
+    return bool(
+        user
+        and getattr(user, "is_authenticated", False)
+        and (
+            getattr(user, "is_superuser", False)
+            or getattr(user, "is_system_admin", False)
+            or getattr(user, "role", "") == "SYSTEM_ADMIN"
+        )
+    )
+
+
+def is_training_admin_user(user) -> bool:
+    return bool(
+        user
+        and getattr(user, "is_authenticated", False)
+        and (
+            getattr(user, "is_training_admin", False)
+            or getattr(user, "role", "") == "TRAINING_ADMIN"
+        )
+    )
+
+
+def is_tutor_user(user) -> bool:
+    return bool(
+        user
+        and getattr(user, "is_authenticated", False)
+        and (
+            getattr(user, "is_tutor", False)
+            or getattr(user, "role", "") == "TUTOR"
+        )
+    )
+
+
+def can_manage_announcement(user, announcement) -> bool:
+    """
+    Permissions for editing, pinning, or deleting an announcement:
+    - System Admin: any announcement.
+    - Training Admin: own announcements or any non-System-Admin announcement.
+    - Tutor: only announcements authored by themselves.
+    - All other roles: read-only.
+    """
+    if not user or not getattr(user, "is_authenticated", False):
+        return False
+    if is_system_admin_user(user):
+        return True
+    if is_training_admin_user(user):
+        if announcement.author_id == user.id:
+            return True
+        author = getattr(announcement, "author", None)
+        return not is_system_admin_user(author)
+    if is_tutor_user(user):
+        return announcement.author_id == user.id
+    return False
+
+
 class AnnouncementSerializer(serializers.ModelSerializer):
     author_name = serializers.SerializerMethodField()
     author_role = serializers.CharField(source="author.role", read_only=True)
     date = serializers.SerializerMethodField()
+    course_id = serializers.UUIDField(source="course.id", read_only=True, allow_null=True)
     course_name = serializers.CharField(source="course.title", read_only=True, allow_null=True)
     course_title = serializers.CharField(source="course.title", read_only=True, allow_null=True)
+    cohort_id = serializers.UUIDField(source="cohort.id", read_only=True, allow_null=True)
     cohort_name = serializers.CharField(source="cohort.name", read_only=True, allow_null=True)
     cohort_names = serializers.SerializerMethodField()
     target_url = serializers.SerializerMethodField()
+    can_edit = serializers.SerializerMethodField()
+    can_delete = serializers.SerializerMethodField()
 
     class Meta:
         from apps.lms.models import Announcement
@@ -187,16 +245,21 @@ class AnnouncementSerializer(serializers.ModelSerializer):
             "author_role",
             "date",
             "created_at",
+            "updated_at",
             "category",
             "is_pinned",
             "course",
+            "course_id",
             "course_name",
             "course_title",
             "target_type",
             "cohort",
+            "cohort_id",
             "cohort_name",
             "cohort_names",
             "target_url",
+            "can_edit",
+            "can_delete",
         ]
 
     def get_author_name(self, obj) -> str:
@@ -213,8 +276,116 @@ class AnnouncementSerializer(serializers.ModelSerializer):
 
     def get_target_url(self, obj) -> str:
         if obj.course_id:
-            return f"/courses/{obj.course_id}?announcement={obj.id}"
-        return f"/courses?announcement={obj.id}"
+            return f"/courses/{obj.course_id}?tab=announcements&announcement={obj.id}"
+        return f"/announcements?id={obj.id}"
+
+    def get_can_edit(self, obj) -> bool:
+        request = self.context.get("request")
+        user = getattr(request, "user", None) if request else None
+        return can_manage_announcement(user, obj)
+
+    def get_can_delete(self, obj) -> bool:
+        request = self.context.get("request")
+        user = getattr(request, "user", None) if request else None
+        return can_manage_announcement(user, obj)
+
+
+def _validate_announcement_targeting(
+    *,
+    user,
+    target_type: str,
+    cohort_id,
+    course_id,
+    instance=None,
+):
+    """Shared validation for creating and updating announcements."""
+    from apps.lms.models import AnnouncementTargetType, Course
+    from apps.lms.services import ContentGateService
+    from apps.live_classes.models import Cohort
+
+    is_admin = is_system_admin_user(user) or is_training_admin_user(user)
+    is_tutor = is_tutor_user(user) and not is_admin
+
+    # Role guard on target_type
+    if is_tutor and target_type in (
+        AnnouncementTargetType.PLATFORM_WIDE,
+        AnnouncementTargetType.COURSE_WIDE,
+    ):
+        raise serializers.ValidationError(
+            {"target_type": "Tutors can only post announcements to their assigned cohorts."}
+        )
+
+    # Validate course_id if provided or required
+    course_obj = None
+    if course_id is not None:
+        course_obj = Course.objects.filter(id=course_id, is_deleted=False).first()
+        if not course_obj:
+            raise serializers.ValidationError({"course_id": "Specified course does not exist."})
+        if is_tutor:
+            allowed_course = ContentGateService.get_visible_courses(user).filter(id=course_obj.id).exists()
+            if not allowed_course:
+                raise serializers.ValidationError(
+                    {"course_id": "You can only link announcements to courses assigned to you."}
+                )
+
+    cohort_obj = None
+    cohorts_objs = None  # None means "preserve existing M2M on partial update"
+
+    if target_type == AnnouncementTargetType.SINGLE_COHORT:
+        if not cohort_id:
+            raise serializers.ValidationError(
+                {"cohort_id": "Please select a target cohort."}
+            )
+        cohort_qs = Cohort.objects.filter(id=cohort_id, is_deleted=False)
+        cohort_obj = cohort_qs.first()
+        if not cohort_obj:
+            raise serializers.ValidationError({"cohort_id": "Specified cohort does not exist."})
+        if is_tutor:
+            if not cohort_obj.is_active or cohort_obj.status == "ended":
+                raise serializers.ValidationError(
+                    {"cohort_id": "Cannot post announcements to an inactive or ended cohort."}
+                )
+            if not cohort_obj.assigned_tutors.filter(id=user.id).exists():
+                raise serializers.ValidationError(
+                    {"cohort_id": "You can only post announcements to cohorts assigned to you."}
+                )
+        cohorts_objs = [cohort_obj]
+
+    elif target_type == AnnouncementTargetType.ALL_ASSIGNED_COHORTS:
+        # Preserve existing M2M if updating an announcement that already targets ALL_ASSIGNED_COHORTS
+        if instance is not None and instance.target_type == AnnouncementTargetType.ALL_ASSIGNED_COHORTS:
+            cohorts_objs = None
+        else:
+            assigned_qs = (
+                user.assigned_cohorts.filter(is_deleted=False, is_active=True)
+                .exclude(status="ended")
+            )
+            assigned_list = list(assigned_qs)
+            if not assigned_list:
+                raise serializers.ValidationError(
+                    {
+                        "target_type": (
+                            "You do not have any active assigned cohorts to broadcast to."
+                            if is_tutor
+                            else "No active cohorts are assigned to your account. Select a specific cohort or Platform-wide."
+                        )
+                    }
+                )
+            cohorts_objs = assigned_list
+
+    elif target_type == AnnouncementTargetType.COURSE_WIDE:
+        if not course_obj:
+            raise serializers.ValidationError(
+                {"course_id": "Please select a course for a course-wide announcement."}
+            )
+        cohort_obj = None
+        cohorts_objs = []
+
+    elif target_type == AnnouncementTargetType.PLATFORM_WIDE:
+        cohort_obj = None
+        cohorts_objs = []
+
+    return course_obj, cohort_obj, cohorts_objs
 
 
 class AnnouncementCreateSerializer(serializers.Serializer):
@@ -223,69 +394,180 @@ class AnnouncementCreateSerializer(serializers.Serializer):
     content = serializers.CharField(required=True)
     category = serializers.CharField(max_length=50, default="COURSE", required=False)
     is_pinned = serializers.BooleanField(default=False, required=False)
-    target_type = serializers.CharField(max_length=30, default="ALL_ASSIGNED_COHORTS", required=False)
+    target_type = serializers.ChoiceField(
+        choices=[
+            ("SINGLE_COHORT", "Single Cohort"),
+            ("ALL_ASSIGNED_COHORTS", "All Assigned Cohorts"),
+            ("COURSE_WIDE", "Course-wide"),
+            ("PLATFORM_WIDE", "Platform-wide"),
+        ],
+        required=False,
+    )
     cohort_id = serializers.UUIDField(required=False, allow_null=True)
+
+    def validate_title(self, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError("Announcement title cannot be empty.")
+        return cleaned
+
+    def validate_content(self, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError("Announcement content cannot be empty.")
+        return cleaned
+
+    def validate_category(self, value: str) -> str:
+        cleaned = (value or "COURSE").strip().upper()
+        return cleaned or "COURSE"
 
     def validate(self, attrs):
         from apps.lms.models import AnnouncementTargetType
-        from apps.live_classes.models import Cohort
 
-        target_type = attrs.get("target_type", AnnouncementTargetType.PLATFORM_WIDE)
-        cohort_id = attrs.get("cohort_id")
         request = self.context.get("request")
         user = request.user if request else None
 
-        if target_type == AnnouncementTargetType.SINGLE_COHORT:
-            if not cohort_id:
-                raise serializers.ValidationError({"cohort_id": "Cohort ID is required when targeting a single cohort."})
-            cohort = Cohort.objects.filter(id=cohort_id, is_deleted=False).first()
-            if not cohort:
-                raise serializers.ValidationError({"cohort_id": "Specified cohort does not exist."})
-            if user and user.role == "TUTOR" and not cohort.assigned_tutors.filter(id=user.id).exists():
-                raise serializers.ValidationError({"cohort_id": "You can only post announcements to cohorts assigned to you."})
-            attrs["cohort_obj"] = cohort
-        elif target_type == AnnouncementTargetType.ALL_ASSIGNED_COHORTS:
-            if user and user.role == "TUTOR":
-                assigned = user.assigned_cohorts.filter(is_deleted=False)
-                if not assigned.exists():
-                    raise serializers.ValidationError({"target_type": "You do not have any assigned cohorts to broadcast to."})
-                attrs["cohorts_objs"] = list(assigned)
-        elif target_type in [AnnouncementTargetType.PLATFORM_WIDE, AnnouncementTargetType.COURSE_WIDE]:
-            # Platform-wide and Course-wide announcements broadcast to all users
-            pass
+        cohort_id = attrs.get("cohort_id")
+        course_id = attrs.get("course_id")
+
+        if "target_type" not in attrs or not attrs.get("target_type"):
+            if cohort_id:
+                attrs["target_type"] = AnnouncementTargetType.SINGLE_COHORT
+            elif is_system_admin_user(user) or is_training_admin_user(user):
+                attrs["target_type"] = (
+                    AnnouncementTargetType.COURSE_WIDE
+                    if course_id
+                    else AnnouncementTargetType.PLATFORM_WIDE
+                )
+            else:
+                attrs["target_type"] = AnnouncementTargetType.ALL_ASSIGNED_COHORTS
+
+        course_obj, cohort_obj, cohorts_objs = _validate_announcement_targeting(
+            user=user,
+            target_type=attrs["target_type"],
+            cohort_id=cohort_id,
+            course_id=course_id,
+            instance=None,
+        )
+        attrs["course_obj"] = course_obj
+        attrs["cohort_obj"] = cohort_obj
+        attrs["cohorts_objs"] = cohorts_objs
         return attrs
 
     def create(self, validated_data):
-        from apps.lms.models import Announcement, AnnouncementTargetType, Course
+        from apps.lms.models import Announcement
 
+        course_obj = validated_data.pop("course_obj", None)
         cohort_obj = validated_data.pop("cohort_obj", None)
         cohorts_objs = validated_data.pop("cohorts_objs", None)
-        course_id = validated_data.pop("course_id", None)
+        validated_data.pop("course_id", None)
         validated_data.pop("cohort_id", None)
-
-        course = None
-        if course_id:
-            course = Course.objects.filter(id=course_id, is_deleted=False).first()
 
         request = self.context.get("request")
         author = request.user
 
         announcement = Announcement.objects.create(
             author=author,
-            course=course,
+            course=course_obj,
             cohort=cohort_obj,
-            **validated_data
+            **validated_data,
         )
 
-        target_type = validated_data.get("target_type")
-        if target_type == AnnouncementTargetType.SINGLE_COHORT and cohort_obj:
-            announcement.cohorts.set([cohort_obj])
-        elif target_type == AnnouncementTargetType.ALL_ASSIGNED_COHORTS and cohorts_objs:
+        if cohorts_objs is not None:
             announcement.cohorts.set(cohorts_objs)
-        elif target_type == AnnouncementTargetType.ALL_ASSIGNED_COHORTS and author and author.assigned_cohorts.exists():
-            announcement.cohorts.set(author.assigned_cohorts.filter(is_deleted=False))
 
         return announcement
+
+
+class AnnouncementUpdateSerializer(serializers.Serializer):
+    course_id = serializers.UUIDField(required=False, allow_null=True)
+    title = serializers.CharField(max_length=255, required=False)
+    content = serializers.CharField(required=False)
+    category = serializers.CharField(max_length=50, required=False)
+    is_pinned = serializers.BooleanField(required=False)
+    target_type = serializers.ChoiceField(
+        choices=[
+            ("SINGLE_COHORT", "Single Cohort"),
+            ("ALL_ASSIGNED_COHORTS", "All Assigned Cohorts"),
+            ("COURSE_WIDE", "Course-wide"),
+            ("PLATFORM_WIDE", "Platform-wide"),
+        ],
+        required=False,
+    )
+    cohort_id = serializers.UUIDField(required=False, allow_null=True)
+
+    def validate_title(self, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError("Announcement title cannot be empty.")
+        return cleaned
+
+    def validate_content(self, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError("Announcement content cannot be empty.")
+        return cleaned
+
+    def validate_category(self, value: str) -> str:
+        cleaned = (value or "").strip().upper()
+        if not cleaned:
+            raise serializers.ValidationError("Category cannot be empty.")
+        return cleaned
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        user = request.user if request else None
+        instance = self.instance
+
+        targeting_changed = any(
+            key in attrs for key in ("target_type", "cohort_id", "course_id")
+        )
+        if targeting_changed:
+            effective_target_type = attrs.get("target_type", instance.target_type)
+            effective_cohort_id = (
+                attrs["cohort_id"] if "cohort_id" in attrs else instance.cohort_id
+            )
+            effective_course_id = (
+                attrs["course_id"] if "course_id" in attrs else instance.course_id
+            )
+            course_obj, cohort_obj, cohorts_objs = _validate_announcement_targeting(
+                user=user,
+                target_type=effective_target_type,
+                cohort_id=effective_cohort_id,
+                course_id=effective_course_id,
+                instance=instance,
+            )
+            attrs["_targeting_changed"] = True
+            attrs["course_obj"] = course_obj
+            attrs["cohort_obj"] = cohort_obj
+            attrs["cohorts_objs"] = cohorts_objs
+        return attrs
+
+    def update(self, instance, validated_data):
+        targeting_changed = validated_data.pop("_targeting_changed", False)
+        course_obj = validated_data.pop("course_obj", None)
+        cohort_obj = validated_data.pop("cohort_obj", None)
+        cohorts_objs = validated_data.pop("cohorts_objs", None)
+        validated_data.pop("course_id", None)
+        validated_data.pop("cohort_id", None)
+
+        update_fields = ["updated_at"]
+        for field in ("title", "content", "category", "is_pinned", "target_type"):
+            if field in validated_data:
+                setattr(instance, field, validated_data[field])
+                update_fields.append(field)
+
+        if targeting_changed:
+            instance.course = course_obj
+            instance.cohort = cohort_obj
+            update_fields.extend(["course", "cohort"])
+
+        instance.save(update_fields=list(dict.fromkeys(update_fields)))
+
+        if targeting_changed and cohorts_objs is not None:
+            instance.cohorts.set(cohorts_objs)
+
+        return instance
 
 
 class PublicInquirySerializer(serializers.ModelSerializer):

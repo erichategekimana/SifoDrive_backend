@@ -211,5 +211,14 @@
     "transactions": [],
     "full_name": "ishimwe",
     "updated_at": "2026-10-23T17:52:56.367202+00:00"
+  },
+  "+250788990011": {
+    "phone_number": "+250788990011",
+    "credits": 0,
+    "total_purchased": 0,
+    "total_consumed": 0,
+    "transactions": [],
+    "full_name": "Eric Ntwari",
+    "updated_at": "2026-12-12T18:38:19.477309+00:00"
   }
 }

@@ -8,7 +8,7 @@ configurations, commission ledger, monthly payouts, and agent kiosk operations.
 import logging
 from django.db.models import Q
 from rest_framework import generics, status
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -76,10 +76,14 @@ class StaffListCreateView(SuccessResponseMixin, generics.ListCreateAPIView):
         return StaffUserListSerializer
 
     def get_queryset(self):
+        from django.db.models import Count
         queryset = (
             User.objects.filter(role__in=STAFF_ROLES)
             .select_related("agent_profile")
-            .prefetch_related("clients_onboarded", "assigned_cohorts")
+            .annotate(
+                _clients_onboarded_count=Count("clients_onboarded", distinct=True),
+                _assigned_cohorts_count=Count("assigned_cohorts", distinct=True),
+            )
             .order_by("-created_at")
         )
         role = self.request.query_params.get("role")
@@ -125,10 +129,14 @@ class StaffDetailView(SuccessResponseMixin, generics.RetrieveUpdateDestroyAPIVie
     lookup_url_kwarg = "staff_id"
 
     def get_queryset(self):
+        from django.db.models import Count
         return (
             User.objects.filter(role__in=STAFF_ROLES)
             .select_related("agent_profile")
-            .prefetch_related("clients_onboarded", "assigned_cohorts")
+            .annotate(
+                _clients_onboarded_count=Count("clients_onboarded", distinct=True),
+                _assigned_cohorts_count=Count("assigned_cohorts", distinct=True),
+            )
         )
 
     def get_serializer_class(self):
@@ -152,6 +160,7 @@ class ServiceCommissionConfigView(SuccessResponseMixin, APIView):
     permission_classes = [IsSystemAdmin]
 
     def get(self, request, *args, **kwargs):
+        AgentService.ensure_default_commission_configs()
         configs = ServiceCommissionConfig.objects.all().order_by("service_name")
         serializer = ServiceCommissionConfigSerializer(configs, many=True)
         return self.success_response(data=serializer.data)
@@ -160,6 +169,7 @@ class ServiceCommissionConfigView(SuccessResponseMixin, APIView):
         service_type = request.data.get("service_type")
         commission_fee = request.data.get("commission_fee_rwf")
         client_price = request.data.get("default_client_price_rwf")
+        commission_tiers = request.data.get("commission_tiers")
         is_active = request.data.get("is_active")
         notes = request.data.get("notes")
 
@@ -184,6 +194,10 @@ class ServiceCommissionConfigView(SuccessResponseMixin, APIView):
                 config.default_client_price_rwf = val
         except (TypeError, ValueError):
             return Response({"detail": "Invalid numeric value for commission or client price."}, status=status.HTTP_400_BAD_REQUEST)
+        if commission_tiers is not None:
+            if not isinstance(commission_tiers, list):
+                return Response({"detail": "commission_tiers must be a list."}, status=status.HTTP_400_BAD_REQUEST)
+            config.commission_tiers = commission_tiers
         if is_active is not None:
             config.is_active = bool(is_active)
         if notes is not None:
@@ -322,29 +336,44 @@ class AgentOnboardClientView(SuccessResponseMixin, APIView):
 class AgentFacilitateServiceView(SuccessResponseMixin, APIView):
     """
     POST /api/v1/auth/agent/facilitate-service/
-      Records a service facilitated by an agent for a client.
-      Calculates and accrues the commission into the agent's ledger automatically.
+      System-Admin-only manual commission recording for a verified agent-facilitated service.
+      Agents cannot self-mint commissions directly; commissions accrue automatically
+      only upon verified payment/completion/approval events.
     """
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsSystemAdmin]
 
     def post(self, request, *args, **kwargs):
-        if request.user.role != UserRole.AGENT and request.user.role != UserRole.SYSTEM_ADMIN:
-            return Response({"detail": "Only agents or administrators can record agent-facilitated services."}, status=status.HTTP_403_FORBIDDEN)
-
         serializer = AgentFacilitateServiceSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+
+        target_agent_id = request.data.get("agent_id")
+        target_agent = (
+            User.objects.filter(id=target_agent_id, role=UserRole.AGENT).first()
+            if target_agent_id
+            else None
+        )
+        if not target_agent:
+            return Response(
+                {"detail": "A valid agent_id is required to record a verified service commission."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         client_phone = serializer.validated_data["client_phone"].strip()
         client = User.objects.filter(phone_number=client_phone).first()
 
         service_type = serializer.validated_data["service_type"]
-        service_ref = serializer.validated_data.get("service_reference", "")
+        service_ref = (serializer.validated_data.get("service_reference") or "").strip()
+        if not service_ref:
+            return Response(
+                {"detail": "A unique non-empty service_reference is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         client_paid = serializer.validated_data.get("amount_paid_by_client_rwf")
         notes = serializer.validated_data.get("notes", "")
 
         try:
             commission = AgentService.record_service_commission(
-                agent=request.user,
+                agent=target_agent,
                 client=client,
                 service_type=service_type,
                 service_reference=service_ref,
@@ -475,4 +504,83 @@ class StaffDirectMessageView(SuccessResponseMixin, APIView):
         return self.success_response(
             data={"recipient_id": str(target.id), "ticket_id": ticket_id},
             message=f"Message sent to {target.full_name or target.phone_number}.",
+        )
+
+
+class AgentApplicationSubmitView(SuccessResponseMixin, APIView):
+    """
+    POST /api/v1/auth/agents/apply/
+    Public endpoint for 'Become a Sifo Agent' applications.
+    Validates applicant info, logs submission, and dispatches an automated confirmation SMS
+    (template-driven and per-phone rate-limited).
+    """
+    permission_classes = [AllowAny]
+    throttle_scope = "public_form"
+
+    def post(self, request, *args, **kwargs):
+        import uuid
+        from apps.core.utils import PhoneNumberUtils
+
+        data = request.data or {}
+        full_name = str(data.get("full_name") or data.get("fullName") or "").strip()
+        raw_phone = str(data.get("phone") or data.get("phone_number") or "").strip()
+        email = str(data.get("email") or "").strip().lower()
+        business_name = str(data.get("business_name") or data.get("businessName") or "").strip()
+        district = str(data.get("district") or "").strip()
+        sector = str(data.get("sector") or "").strip()
+        notes = str(data.get("notes") or "").strip()
+        req_lang = str(data.get("language") or "rw").strip().lower()
+
+        if not full_name or not raw_phone:
+            return self.error_response(
+                code="VALIDATION_ERROR",
+                message="Full name and phone number are required.",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+
+        normalized_phone = PhoneNumberUtils.normalize(raw_phone, default_region="RW")
+        if not normalized_phone:
+            return self.error_response(
+                code="INVALID_PHONE",
+                message="Please enter a valid Rwandan phone number.",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+
+        ref_code = f"AGT-{uuid.uuid4().hex[:8].upper()}"
+
+        # Dispatch automated confirmation SMS (non-blocking, respects template toggle & rate limit)
+        sms_status = {"sent": False, "skipped": True}
+        try:
+            from apps.notifications.models import NotificationType
+            from apps.notifications.services import NotificationService
+
+            sms_status = NotificationService.trigger_automated_sms(
+                notification_type=NotificationType.AGENT_APPLICATION_RECEIVED,
+                phone_number=normalized_phone,
+                context={
+                    "name": full_name,
+                    "reference": ref_code,
+                    "business_name": business_name or "Sifo Agent",
+                    "district": district or "Rwanda",
+                    "sector": sector,
+                },
+                language=req_lang if req_lang in ("rw", "en") else "rw",
+            )
+        except Exception:
+            pass
+
+        return self.success_response(
+            data={
+                "reference": ref_code,
+                "full_name": full_name,
+                "phone_number": normalized_phone,
+                "email": email,
+                "business_name": business_name,
+                "district": district,
+                "sector": sector,
+                "notes": notes,
+                "sms_confirmation": sms_status,
+            },
+            message="Agent application submitted successfully.",
+            status_code=status.HTTP_201_CREATED,
         )

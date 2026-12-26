@@ -27,8 +27,11 @@ env = environ.Env(
     IREMBO_BOOKING_RETENTION_DAYS=(int, 365),
 )
 
-# Read .env file if it exists (silently skip in production containers)
-environ.Env.read_env(BASE_DIR / ".env", overwrite=True)
+# Read .env file if it exists without overriding real container/process environment variables
+environ.Env.read_env(BASE_DIR / ".env", overwrite=False)
+
+# Trusted reverse-proxy IPs (empty by default so X-Forwarded-For cannot be spoofed)
+TRUSTED_PROXY_IPS = env.list("TRUSTED_PROXY_IPS", default=[])
 
 
 # ---------------------------------------------------------------------------
@@ -133,9 +136,10 @@ DATABASES = {
         "PASSWORD": env("DB_PASSWORD", default="sifo_password"),
         "HOST": env("DB_HOST", default="localhost"),
         "PORT": env("DB_PORT", default="5432"),
-        "ATOMIC_REQUESTS": True,  # Wrap every request in a transaction
+        "ATOMIC_REQUESTS": False,  # Use explicit transaction.atomic() on multi-write services
         "CONN_MAX_AGE": 60,
-        "OPTIONS": {},
+        "CONN_HEALTH_CHECKS": True,
+        "OPTIONS": {"connect_timeout": 5},
     }
 }
 
@@ -149,7 +153,6 @@ CACHES = {
         "LOCATION": env("REDIS_URL", default="redis://localhost:6379/0"),
         "OPTIONS": {
             "CLIENT_CLASS": "django_redis.client.DefaultClient",
-            "COMPRESSOR": "django_redis.compressors.zlib.ZlibCompressor",
             "IGNORE_EXCEPTIONS": True,
         },
         "KEY_PREFIX": "sifo",
@@ -202,6 +205,10 @@ STATICFILES_DIRS = [BASE_DIR / "static"]
 MEDIA_URL = "/media/"
 MEDIA_ROOT = BASE_DIR / "media"
 
+# Upload size caps (defense against memory/storage DoS)
+FILE_UPLOAD_MAX_MEMORY_SIZE = 10 * 1024 * 1024   # 10 MB
+DATA_UPLOAD_MAX_MEMORY_SIZE = 25 * 1024 * 1024   # 25 MB
+
 
 # ---------------------------------------------------------------------------
 # Django REST Framework
@@ -230,6 +237,7 @@ REST_FRAMEWORK = {
     "PAGE_SIZE": 20,
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
     "EXCEPTION_HANDLER": "apps.core.exceptions.custom_exception_handler",
+    "NUM_PROXIES": env.int("DRF_NUM_PROXIES", default=0),
     "DEFAULT_THROTTLE_CLASSES": [
         "rest_framework.throttling.AnonRateThrottle",
         "rest_framework.throttling.UserRateThrottle",
@@ -238,8 +246,10 @@ REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_RATES": {
         "anon": "60/hour",
         "user": "1000/hour",
-        "otp": "5/hour",       # Strict OTP rate limiting
-        "payment": "30/hour",  # Payment initiation
+        "login": "20/hour",       # Brute-force protection on login / password change
+        "otp": "5/hour",          # Strict OTP rate limiting
+        "payment": "30/hour",     # Payment initiation & webhooks
+        "public_form": "20/hour", # Public booking/agent/enterprise/inquiry forms
     },
 }
 
@@ -324,14 +334,42 @@ CELERY_RESULT_EXTENDED = True
 CELERY_TASK_ACKS_LATE = True              # Ack after task completion (safer)
 CELERY_WORKER_PREFETCH_MULTIPLIER = 1
 
+# Scheduled compliance & data retention jobs (Rwanda Law No. 058/2021)
+from celery.schedules import crontab  # noqa: E402
+CELERY_BEAT_SCHEDULE = {
+    "purge-proctoring-snapshots-daily": {
+        "task": "examinations.purge_proctoring_snapshots",
+        "schedule": crontab(hour=2, minute=0),
+    },
+    "purge-expired-irembo-bookings-daily": {
+        "task": "booking.purge_expired_bookings",
+        "schedule": crontab(hour=2, minute=30),
+    },
+    "cleanup-old-sms-logs-weekly": {
+        "task": "notifications.cleanup_old_sms_logs",
+        "schedule": crontab(hour=3, minute=0, day_of_week="sunday"),
+    },
+}
+
 
 # ---------------------------------------------------------------------------
-# File Storage (MinIO / S3-compatible)
+# File Storage (Django 5.1 STORAGES — Local or MinIO / S3-compatible)
 # ---------------------------------------------------------------------------
 USE_MINIO = env.bool("USE_MINIO", default=False)
 
+STORAGES = {
+    "default": {
+        "BACKEND": "django.core.files.storage.FileSystemStorage",
+    },
+    "staticfiles": {
+        "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage",
+    },
+}
+
 if USE_MINIO:
-    DEFAULT_FILE_STORAGE = "storages.backends.s3boto3.S3Boto3Storage"
+    STORAGES["default"] = {
+        "BACKEND": "storages.backends.s3boto3.S3Boto3Storage",
+    }
     AWS_S3_ENDPOINT_URL = env("AWS_S3_ENDPOINT_URL")
     AWS_ACCESS_KEY_ID = env("AWS_ACCESS_KEY_ID")
     AWS_SECRET_ACCESS_KEY = env("AWS_SECRET_ACCESS_KEY")
@@ -344,9 +382,10 @@ if USE_MINIO:
 
 
 # ---------------------------------------------------------------------------
-# PII Encryption (AES-256 via Fernet for National ID columns)
+# PII Encryption (Fernet AES-128-CBC + HMAC-SHA256 with MultiFernet key rotation)
 # ---------------------------------------------------------------------------
 PII_ENCRYPTION_KEY = env("PII_ENCRYPTION_KEY", default="")
+PII_ENCRYPTION_KEYS = env.list("PII_ENCRYPTION_KEYS", default=[])
 
 
 # ---------------------------------------------------------------------------
@@ -374,6 +413,7 @@ MTN_MOMO = {
     "SUBSCRIPTION_KEY": env("MTN_MOMO_SUBSCRIPTION_KEY", default=""),
     "API_USER": env("MTN_MOMO_API_USER", default=""),
     "API_KEY": env("MTN_MOMO_API_KEY", default=""),
+    "WEBHOOK_SECRET": env("MTN_MOMO_WEBHOOK_SECRET", default=""),
     "ENVIRONMENT": env("MTN_MOMO_ENVIRONMENT", default="sandbox"),
     "CURRENCY": "RWF",
     "CALLBACK_HOST": env("FRONTEND_URL", default="http://localhost:3000"),

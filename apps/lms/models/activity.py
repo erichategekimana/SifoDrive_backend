@@ -128,16 +128,24 @@ class CohortActivity(BaseModel):
         verbose_name = _("Cohort Activity")
         verbose_name_plural = _("Cohort Activities")
         ordering = ["-due_date", "-created_at"]
+        indexes = [
+            models.Index(fields=["cohort", "is_published", "-due_date"], name="lms_cact_coh_pub_due_idx"),
+            models.Index(fields=["course", "cohort"], name="lms_cact_crs_coh_idx"),
+        ]
 
     def __str__(self) -> str:
         return f"{self.title} ({self.cohort.name})"
 
     @property
     def submission_count(self) -> int:
+        if "_submission_count" in self.__dict__:
+            return int(self.__dict__["_submission_count"])
         return self.submissions.count()
 
     @property
     def graded_count(self) -> int:
+        if "_graded_count" in self.__dict__:
+            return int(self.__dict__["_graded_count"])
         return self.submissions.filter(
             status=StudentActivitySubmission.SubmissionStatus.GRADED
         ).count()
@@ -211,6 +219,10 @@ class StudentActivitySubmission(BaseModel):
         verbose_name = _("Student Activity Submission")
         verbose_name_plural = _("Student Activity Submissions")
         ordering = ["-submitted_at"]
+        indexes = [
+            models.Index(fields=["activity", "status"], name="lms_asub_act_stat_idx"),
+            models.Index(fields=["student", "-submitted_at"], name="lms_asub_stud_sub_idx"),
+        ]
 
     def __str__(self) -> str:
         return f"{self.student.full_name or self.student.phone_number} → {self.activity.title} [{self.status}]"

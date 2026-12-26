@@ -16,7 +16,7 @@ from apps.booking.serializers import (
 from apps.booking.services import BookingService
 from apps.core.mixins import SuccessResponseMixin
 from apps.core.pagination import StandardResultsPagination
-from apps.core.permissions import IsAdminLevel
+from apps.core.permissions import HasAcceptedPrivacyPolicy, IsSystemAdmin, IsTrainingAdminOrAbove
 
 logger = logging.getLogger("apps.booking.views.booking_views")
 
@@ -24,9 +24,10 @@ logger = logging.getLogger("apps.booking.views.booking_views")
 class BookingApplicationCreateView(SuccessResponseMixin, APIView):
     """
     Submit a driving test booking application.
-    Requires authentication (Guest or Student).
+    Requires authentication and explicit Privacy Policy consent (Rwanda Law No 058/2021).
     """
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, HasAcceptedPrivacyPolicy]
+    throttle_scope = "public_form"
 
     def post(self, request, *args, **kwargs):
         serializer = BookingApplicationCreateSerializer(data=request.data)
@@ -50,6 +51,8 @@ class BookingApplicationCreateView(SuccessResponseMixin, APIView):
             request=request,
         )
 
+        # Commission is accrued upon booking completion (not unpaid application submission).
+
         out_serializer = BookingApplicationDetailSerializer(booking, context={"request": request})
         return self.created_response(
             data=out_serializer.data,
@@ -66,7 +69,11 @@ class MyBookingsListView(SuccessResponseMixin, generics.ListAPIView):
     pagination_class = StandardResultsPagination
 
     def get_queryset(self):
-        return BookingApplication.objects.filter(applicant=self.request.user).order_by("-submitted_at")
+        return (
+            BookingApplication.objects.filter(applicant=self.request.user)
+            .select_related("partner_teacher")
+            .order_by("-submitted_at")
+        )
 
 
 class BookingDetailView(SuccessResponseMixin, generics.RetrieveAPIView):
@@ -79,9 +86,10 @@ class BookingDetailView(SuccessResponseMixin, generics.RetrieveAPIView):
 
     def get_queryset(self):
         user = self.request.user
-        if user.is_staff or getattr(user, "role", None) in ("SYSTEM_ADMIN", "ENTERPRISE_ADMIN", "BOARD_REVIEWER"):
-            return BookingApplication.objects.all()
-        return BookingApplication.objects.filter(applicant=user)
+        base = BookingApplication.objects.select_related("partner_teacher", "assigned_agent", "applicant")
+        if user.is_superuser or getattr(user, "role", None) == "SYSTEM_ADMIN":
+            return base.all()
+        return base.filter(models.Q(applicant=user) | models.Q(assigned_agent=user))
 
 
 class BookingCancelView(SuccessResponseMixin, APIView):
@@ -110,12 +118,12 @@ class AdminBookingOrderListView(SuccessResponseMixin, generics.ListAPIView):
     Admin queue: list all booking orders with advanced filtering and search.
     Restricted to Admin Level (Enterprise Admin, Board Reviewer, System Admin).
     """
-    permission_classes = [IsAuthenticated, IsAdminLevel]
+    permission_classes = [IsAuthenticated, IsTrainingAdminOrAbove]
     serializer_class = BookingApplicationListSerializer
     pagination_class = StandardResultsPagination
 
     def get_queryset(self):
-        qs = BookingApplication.objects.all().order_by("-submitted_at")
+        qs = BookingApplication.objects.select_related("partner_teacher").all().order_by("-submitted_at")
 
         # Filters
         state_param = self.request.query_params.get("state")
@@ -152,16 +160,16 @@ class AdminBookingOrderDetailView(SuccessResponseMixin, generics.RetrieveAPIView
     """
     Admin detail view for a booking application. Exposes decrypted NID to authorized admin.
     """
-    permission_classes = [IsAuthenticated, IsAdminLevel]
+    permission_classes = [IsAuthenticated, IsTrainingAdminOrAbove]
     serializer_class = BookingApplicationDetailSerializer
-    queryset = BookingApplication.objects.all()
+    queryset = BookingApplication.objects.select_related("partner_teacher", "assigned_agent", "applicant").all()
 
 
 class AdminBookingAssignAgentView(SuccessResponseMixin, APIView):
     """
     Assign an agent/admin to process the booking. Transitions state to PROCESSING.
     """
-    permission_classes = [IsAuthenticated, IsAdminLevel]
+    permission_classes = [IsAuthenticated, IsTrainingAdminOrAbove]
 
     def post(self, request, pk, *args, **kwargs):
         target_agent = request.user
@@ -193,7 +201,7 @@ class AdminBookingStatusUpdateView(SuccessResponseMixin, APIView):
     """
     Update booking state (e.g. SLOTS_UNAVAILABLE, CANCELLED).
     """
-    permission_classes = [IsAuthenticated, IsAdminLevel]
+    permission_classes = [IsAuthenticated, IsTrainingAdminOrAbove]
 
     def patch(self, request, pk, *args, **kwargs):
         serializer = AdminBookingStatusUpdateSerializer(data=request.data)
@@ -217,11 +225,36 @@ class AdminBookingStatusUpdateView(SuccessResponseMixin, APIView):
                 request=request,
             )
         else:
-            booking = BookingApplication.objects.get(id=pk)
+            booking = BookingApplication.objects.filter(id=pk).first()
+            if not booking:
+                return self.error_response(
+                    code="NOT_FOUND",
+                    message="Booking application not found.",
+                    status_code=status.HTTP_404_NOT_FOUND,
+                )
+            if booking.state in (BookingState.COMPLETED, BookingState.CANCELLED):
+                return self.error_response(
+                    code="INVALID_STATE_TRANSITION",
+                    message=f"Cannot modify a booking that is already {booking.state}.",
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                )
+            old_state = booking.state
             booking.state = new_state
             if notes:
                 booking.agent_notes = notes
             booking.save(update_fields=["state", "agent_notes", "updated_at"])
+            try:
+                from apps.audit.services.audit_service import AuditService
+                AuditService.log_booking_state_changed(
+                    booking=booking,
+                    from_state=old_state,
+                    to_state=new_state,
+                    performed_by=request.user,
+                    reason=notes or f"Status updated to {new_state}",
+                    request=request,
+                )
+            except Exception:
+                pass
 
         out_serializer = BookingApplicationDetailSerializer(booking, context={"request": request})
         return self.success_response(
@@ -235,7 +268,7 @@ class AdminBookingCompleteView(SuccessResponseMixin, APIView):
     Complete booking: attach Irembo billing number and notify applicant.
     Supports multipart form for confirmation PDF upload.
     """
-    permission_classes = [IsAuthenticated, IsAdminLevel]
+    permission_classes = [IsAuthenticated, IsTrainingAdminOrAbove]
     parser_classes = [MultiPartParser, FormParser, JSONParser]
 
     def post(self, request, pk, *args, **kwargs):
@@ -274,7 +307,7 @@ class AgentBookingOrderListView(SuccessResponseMixin, generics.ListAPIView):
     def get_queryset(self):
         qs = BookingApplication.objects.filter(
             assigned_agent=self.request.user
-        ).select_related("applicant", "assigned_agent", "preferred_partner_teacher").order_by("-created_at")
+        ).select_related("applicant", "assigned_agent", "partner_teacher").order_by("-created_at")
         st = self.request.query_params.get("state")
         if st and st.upper() != "ALL":
             qs = qs.filter(state=st.upper())

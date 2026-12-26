@@ -22,7 +22,12 @@ class Command(BaseCommand):
         parser.add_argument("--dry-run", action="store_true", help="Count eligible files without deleting.")
 
     def handle(self, *args, **opts):
-        days = int(getattr(settings, "PROCTORING_SNAPSHOT_RETENTION_DAYS", 30))
+        days = int(
+            getattr(settings, "COMPLIANCE", {}).get(
+                "PROCTORING_SNAPSHOT_RETENTION_DAYS",
+                getattr(settings, "PROCTORING_SNAPSHOT_RETENTION_DAYS", 30),
+            )
+        )
         cutoff = timezone.now() - timedelta(days=days)
         dry = opts["dry_run"]
         purged = 0
@@ -34,6 +39,14 @@ class Command(BaseCommand):
                 ev.snapshot_image.delete(save=False)
                 ev.snapshot_image = ""
                 ev.save(update_fields=["snapshot_image", "updated_at"])
+
+        media_events = ProctoringEvent.objects.filter(created_at__lt=cutoff).exclude(media_file="")
+        for ev in media_events.iterator():
+            purged += 1
+            if not dry:
+                ev.media_file.delete(save=False)
+                ev.media_file = ""
+                ev.save(update_fields=["media_file", "updated_at"])
 
         sessions = ExamSession.objects.filter(created_at__lt=cutoff).exclude(identity_image="")
         for sess in sessions.iterator():
@@ -47,4 +60,4 @@ class Command(BaseCommand):
             AuditService.log_snapshot_purge(performed_by=None, purged_count=purged)
 
         label = "DRY RUN — " if dry else ""
-        self.stdout.write(self.style.SUCCESS(f"{label}Purged {purged} snapshot file(s) older than {days} days."))
+        self.stdout.write(self.style.SUCCESS(f"{label}Purged {purged} proctoring file(s) older than {days} days."))

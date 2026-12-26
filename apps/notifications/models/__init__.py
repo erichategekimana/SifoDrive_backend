@@ -10,6 +10,7 @@ from .notification import (
     Notification,
 )
 from .sms_log import SMSNotification
+from .api_client import SMSApiClient
 from .template import NotificationTemplate
 from .preference import NotificationPreference
 
@@ -22,6 +23,7 @@ __all__ = [
     "NotificationManager",
     "Notification",
     "SMSNotification",
+    "SMSApiClient",
     "NotificationTemplate",
     "NotificationPreference",
 ]

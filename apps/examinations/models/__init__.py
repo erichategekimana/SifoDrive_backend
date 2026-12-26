@@ -20,6 +20,10 @@ from apps.examinations.models.certificates import (
     Certificate,
     CertificateTemplate,
 )
+from apps.examinations.models.enterprise_membership import (
+    EnterpriseExamMembership,
+    EnterprisePlanDuration,
+)
 
 __all__ = [
     "Exam",
@@ -32,5 +36,7 @@ __all__ = [
     "ProctoringEvent",
     "CertificateTemplate",
     "Certificate",
+    "EnterpriseExamMembership",
+    "EnterprisePlanDuration",
 ]
 

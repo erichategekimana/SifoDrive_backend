@@ -8,6 +8,12 @@ from .sms_serializers import (
     DirectSMSRequestSerializer,
 )
 from .template_serializers import NotificationTemplateSerializer
+from .api_client_serializers import (
+    SMSApiClientSerializer,
+    SMSApiClientCreateSerializer,
+    ExternalSMSSendSerializer,
+    ExternalSMSTemplateSendSerializer,
+)
 
 __all__ = [
     "NotificationSerializer",
@@ -16,4 +22,8 @@ __all__ = [
     "SMSNotificationSerializer",
     "DirectSMSRequestSerializer",
     "NotificationTemplateSerializer",
+    "SMSApiClientSerializer",
+    "SMSApiClientCreateSerializer",
+    "ExternalSMSSendSerializer",
+    "ExternalSMSTemplateSendSerializer",
 ]

@@ -64,6 +64,7 @@ from .support_serializers import (
     PublicInquirySerializer,
     AnnouncementSerializer,
     AnnouncementCreateSerializer,
+    AnnouncementUpdateSerializer,
 )
 
 __all__ = [
@@ -111,5 +112,6 @@ __all__ = [
     # Announcements
     "AnnouncementSerializer",
     "AnnouncementCreateSerializer",
+    "AnnouncementUpdateSerializer",
 ]
 

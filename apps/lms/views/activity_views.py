@@ -65,18 +65,28 @@ class TutorCohortActivitiesListCreateView(SuccessResponseMixin, APIView):
             request.query_params.get("all_cohorts") == "true"
             or is_admin
         )
+        from django.db.models import Count, Q
         if show_all and course_id:
             qs = CohortActivity.objects.filter(
                 course_id=course_id, is_deleted=False
-            ).select_related("cohort", "course", "created_by")
+            ).select_related("cohort", "course", "module", "created_by")
             if not is_admin:
                 qs = qs.filter(cohort__in=request.user.assigned_cohorts.all())
         else:
             qs = CohortActivity.objects.filter(
                 cohort=cohort, is_deleted=False
-            ).select_related("cohort", "course", "created_by")
+            ).select_related("cohort", "course", "module", "created_by")
             if course_id:
                 qs = qs.filter(course_id=course_id)
+
+        qs = qs.annotate(
+            _submission_count=Count("submissions", distinct=True),
+            _graded_count=Count(
+                "submissions",
+                filter=Q(submissions__status=StudentActivitySubmission.SubmissionStatus.GRADED),
+                distinct=True,
+            ),
+        )
 
         serializer = CohortActivitySerializer(qs, many=True, context={"request": request})
         return self.success_response(data=serializer.data)
@@ -129,6 +139,12 @@ class TutorCohortActivitiesListCreateView(SuccessResponseMixin, APIView):
             except Exception:
                 allowed_methods = [m.strip() for m in allowed_methods.split(",") if m.strip()]
 
+        from apps.core.validators import validate_document_or_image_upload, validate_safe_http_url
+        uploaded_attachment = request.FILES.get("attachment") or data.get("attachment")
+        if uploaded_attachment is not None and hasattr(uploaded_attachment, "read"):
+            uploaded_attachment = validate_document_or_image_upload(uploaded_attachment, max_size_mb=15)
+        attachment_url = validate_safe_http_url(data.get("attachment_url", ""))
+
         created_activities = []
         for c in cohorts_to_target:
             activity = CohortActivityService.create_activity(
@@ -143,8 +159,8 @@ class TutorCohortActivitiesListCreateView(SuccessResponseMixin, APIView):
                 submission_type=data.get("submission_type", "TEXT_RESPONSE"),
                 allowed_submission_methods=allowed_methods or ["text"],
                 resource_type=data.get("resource_type", "TEXT"),
-                attachment=request.FILES.get("attachment") or data.get("attachment"),
-                attachment_url=data.get("attachment_url", ""),
+                attachment=uploaded_attachment,
+                attachment_url=attachment_url,
                 total_points=data.get("total_points", 100),
                 passing_points=data.get("passing_points", 70),
                 open_date=data.get("open_date"),
@@ -198,9 +214,10 @@ class TutorCohortActivityDetailUpdateDeleteView(SuccessResponseMixin, APIView):
         serializer.is_valid(raise_exception=True)
         updated = serializer.save()
 
-        # Handle attachment file if uploaded
+        # Handle attachment file if uploaded (strict extension + magic-byte + size check)
         if "attachment" in request.FILES:
-            updated.attachment = request.FILES["attachment"]
+            from apps.core.validators import validate_document_or_image_upload
+            updated.attachment = validate_document_or_image_upload(request.FILES["attachment"], max_size_mb=15)
             updated.save(update_fields=["attachment", "updated_at"])
 
         return self.success_response(
@@ -230,7 +247,7 @@ class TutorCohortActivitySubmissionsListView(SuccessResponseMixin, APIView):
         except CohortActivity.DoesNotExist:
             raise NotFound("Activity not found.")
 
-        submissions = activity.submissions.filter(is_deleted=False).select_related("student")
+        submissions = activity.submissions.filter(is_deleted=False).select_related("student", "activity", "graded_by")
         serializer = StudentActivitySubmissionSerializer(submissions, many=True, context={"request": request})
         return self.success_response(data=serializer.data)
 
@@ -313,13 +330,21 @@ class StudentCohortActivitiesListView(SuccessResponseMixin, APIView):
             except Cohort.DoesNotExist:
                 raise NotFound("Cohort not found.")
 
-            if user.role == UserRole.STUDENT and not cohort.students.filter(id=user.id).exists():
-                raise PermissionDenied("You are not enrolled in this cohort.")
+            if user.role == UserRole.STUDENT:
+                from apps.payments.services.payment_service import PaymentService
+                if not PaymentService.has_active_tuition(user):
+                    raise PermissionDenied("Please complete tuition payment to access cohort activities.")
+                if not cohort.students.filter(id=user.id).exists():
+                    raise PermissionDenied("You are not enrolled in this cohort.")
             cohort_qs = [cohort]
         else:
             if user.role in (UserRole.SYSTEM_ADMIN, UserRole.TRAINING_ADMIN) or user.is_superuser:
                 cohort_qs = Cohort.objects.all()
             else:
+                if user.role == UserRole.STUDENT:
+                    from apps.payments.services.payment_service import PaymentService
+                    if not PaymentService.has_active_tuition(user):
+                        return self.success_response(data=[])
                 from django.db.models import Q
                 today = timezone.now().date()
                 cohort_qs = user.enrolled_cohorts.filter(is_active=True).filter(
@@ -328,10 +353,20 @@ class StudentCohortActivitiesListView(SuccessResponseMixin, APIView):
                 if not cohort_qs.exists():
                     return self.success_response(data=[])
 
+        from django.db.models import Count, Q
         course_id = request.query_params.get("course_id")
-        qs = CohortActivity.objects.filter(
-            cohort__in=cohort_qs, is_deleted=False
-        ).select_related("cohort", "course", "module", "created_by")
+        qs = (
+            CohortActivity.objects.filter(cohort__in=cohort_qs, is_deleted=False)
+            .select_related("cohort", "course", "module", "created_by")
+            .annotate(
+                _submission_count=Count("submissions", distinct=True),
+                _graded_count=Count(
+                    "submissions",
+                    filter=Q(submissions__status=StudentActivitySubmission.SubmissionStatus.GRADED),
+                    distinct=True,
+                ),
+            )
+        )
         if user.role == UserRole.STUDENT:
             qs = qs.filter(is_published=True, is_locked=False)
         if course_id:
@@ -340,7 +375,9 @@ class StudentCohortActivitiesListView(SuccessResponseMixin, APIView):
         # Attach student submission if exists
         submissions = {
             s.activity_id: s
-            for s in StudentActivitySubmission.objects.filter(student=user, activity__in=qs)
+            for s in StudentActivitySubmission.objects.filter(
+                student=user, activity__in=qs
+            ).select_related("student", "activity", "graded_by")
         }
 
         results = []
@@ -392,7 +429,8 @@ class StudentCohortActivitySubmitView(SuccessResponseMixin, APIView):
             or request.data.get("text_content")
             or ""
         )
-        submission_link = (
+        from apps.core.validators import validate_document_or_image_upload, validate_safe_http_url
+        submission_link = validate_safe_http_url(
             request.data.get("submission_link")
             or request.data.get("link")
             or ""
@@ -403,6 +441,8 @@ class StudentCohortActivitySubmitView(SuccessResponseMixin, APIView):
             or request.FILES.get("attachment_file")
             or request.FILES.get("file")
         )
+        if attachment is not None:
+            attachment = validate_document_or_image_upload(attachment, max_size_mb=15)
 
         submission = CohortActivityService.submit_activity(
             activity=activity,

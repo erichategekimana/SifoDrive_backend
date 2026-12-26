@@ -187,13 +187,25 @@ class CourseGroupListSerializer(serializers.ModelSerializer):
     def get_creator_role(self, obj: CourseGroup) -> str:
         return "Tutor" if obj.created_by.role in ["TUTOR", "SYSTEM_ADMIN", "TRAINING_ADMIN"] else "Student"
 
+    def _get_prefetched_members(self, obj: CourseGroup):
+        if "members" in getattr(obj, "_prefetched_objects_cache", {}):
+            return obj._prefetched_objects_cache["members"]
+        return None
+
     def get_members_count(self, obj: CourseGroup) -> int:
+        prefetched = self._get_prefetched_members(obj)
+        if prefetched is not None:
+            return len(prefetched)
         return obj.members.count()
 
     def get_is_member(self, obj: CourseGroup) -> bool:
         request = self.context.get("request")
         if not request or not request.user.is_authenticated:
             return False
+        prefetched = self._get_prefetched_members(obj)
+        if prefetched is not None:
+            uid = request.user.id
+            return any(m.id == uid for m in prefetched)
         return obj.members.filter(id=request.user.id).exists()
 
     def get_can_add_members(self, obj: CourseGroup) -> bool:
@@ -208,7 +220,11 @@ class CourseGroupListSerializer(serializers.ModelSerializer):
         if obj.created_by_id == user.id:
             return True
 
-        is_member = obj.members.filter(id=user.id).exists()
+        prefetched = self._get_prefetched_members(obj)
+        if prefetched is not None:
+            is_member = any(m.id == user.id for m in prefetched)
+        else:
+            is_member = obj.members.filter(id=user.id).exists()
         creator = obj.created_by
         creator_is_student = (
             creator
@@ -239,6 +255,8 @@ class CourseGroupListSerializer(serializers.ModelSerializer):
         return obj.created_at.strftime("%b %d, %Y")
 
     def get_last_activity(self, obj: CourseGroup) -> str:
+        if "latest_activity" in obj.__dict__ and obj.__dict__["latest_activity"] is not None:
+            return format_relative_time(obj.__dict__["latest_activity"])
         last_msg = obj.messages.filter(is_deleted=False).order_by("-created_at").first()
         dt = last_msg.created_at if last_msg else (obj.updated_at or obj.created_at)
         return format_relative_time(dt)

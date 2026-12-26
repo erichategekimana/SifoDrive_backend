@@ -17,6 +17,7 @@ from apps.lms.models import (
 from apps.lms.serializers import (
     AnnouncementCreateSerializer,
     AnnouncementSerializer,
+    AnnouncementUpdateSerializer,
     HelpTicketCreateSerializer,
     HelpTicketFeedbackSerializer,
     HelpTicketForwardSerializer,
@@ -25,6 +26,12 @@ from apps.lms.serializers import (
     HelpTicketStatusUpdateSerializer,
     PublicInquirySerializer,
     SupportAssignableUserSerializer,
+)
+from apps.lms.serializers.support_serializers import (
+    can_manage_announcement,
+    is_system_admin_user,
+    is_training_admin_user,
+    is_tutor_user,
 )
 
 logger = logging.getLogger(__name__)
@@ -337,6 +344,7 @@ class SupportAssignableUsersView(SuccessResponseMixin, APIView):
 class PublicInquiryCreateView(SuccessResponseMixin, generics.CreateAPIView):
     """POST /api/v1/lms/support/inquiries/ — Submit a public contact inquiry."""
     permission_classes = [permissions.AllowAny]
+    throttle_scope = "public_form"
     serializer_class = PublicInquirySerializer
     queryset = PublicInquiry.objects.all()
 
@@ -385,138 +393,234 @@ class AdminPublicInquiryListUpdateView(SuccessResponseMixin, APIView):
         return self.success_response(data=PublicInquirySerializer(inquiry).data, message="Inquiry updated.")
 
 
+def _visible_announcements_queryset(user, course_id=None, cohort_id=None):
+    """
+    Build the strictly isolated queryset of Announcements visible to `user`.
+    - System Admin & Training Admin: all non-deleted announcements.
+    - Tutor: own authored announcements, PLATFORM_WIDE, COURSE_WIDE for assigned courses,
+      and SINGLE_COHORT / ALL_ASSIGNED_COHORTS targeting their assigned cohorts.
+    - Student: PLATFORM_WIDE always; plus SINGLE_COHORT / ALL_ASSIGNED_COHORTS for active,
+      started, non-ended enrolled cohorts and COURSE_WIDE for visible courses ONLY when the
+      student has active paid tuition.
+    - Board Reviewer, Guest, Agent, Enterprise Admin: PLATFORM_WIDE only.
+    """
+    from django.utils import timezone
+    from apps.lms.services import ContentGateService
+
+    qs = (
+        Announcement.objects.filter(is_deleted=False)
+        .select_related("author", "course", "cohort")
+        .prefetch_related("cohorts")
+    )
+
+    is_admin = is_system_admin_user(user) or is_training_admin_user(user)
+
+    if not is_admin:
+        if is_tutor_user(user):
+            assigned_cohort_ids = list(
+                user.assigned_cohorts.filter(is_deleted=False).values_list("id", flat=True)
+            )
+            visible_course_ids = list(
+                ContentGateService.get_visible_courses(user).values_list("id", flat=True)
+            )
+            cond = (
+                Q(author=user)
+                | Q(target_type=AnnouncementTargetType.PLATFORM_WIDE)
+            )
+            if assigned_cohort_ids:
+                cond |= (
+                    (Q(target_type=AnnouncementTargetType.SINGLE_COHORT) & Q(cohort_id__in=assigned_cohort_ids))
+                    | (Q(target_type=AnnouncementTargetType.ALL_ASSIGNED_COHORTS) & Q(cohorts__id__in=assigned_cohort_ids))
+                )
+            if visible_course_ids:
+                cond |= (
+                    Q(target_type=AnnouncementTargetType.COURSE_WIDE) & Q(course_id__in=visible_course_ids)
+                )
+            qs = qs.filter(cond)
+        elif getattr(user, "role", None) == "STUDENT":
+            from apps.payments.services.payment_service import PaymentService
+
+            has_tuition = PaymentService.has_active_tuition(user)
+            enrolled_cohort_ids = []
+            visible_course_ids = []
+            if has_tuition and hasattr(user, "enrolled_cohorts"):
+                today = timezone.now().date()
+                enrolled_cohort_ids = list(
+                    user.enrolled_cohorts.filter(
+                        is_deleted=False,
+                        is_active=True,
+                    )
+                    .exclude(status="ended")
+                    .filter(Q(start_date__isnull=True) | Q(start_date__lte=today))
+                    .filter(Q(end_date__isnull=True) | Q(end_date__gte=today))
+                    .values_list("id", flat=True)
+                )
+                if enrolled_cohort_ids:
+                    visible_course_ids = list(
+                        ContentGateService.get_visible_courses(user).values_list("id", flat=True)
+                    )
+
+            cond = Q(target_type=AnnouncementTargetType.PLATFORM_WIDE)
+            if enrolled_cohort_ids:
+                cond |= (
+                    (Q(target_type=AnnouncementTargetType.SINGLE_COHORT) & Q(cohort_id__in=enrolled_cohort_ids))
+                    | (Q(target_type=AnnouncementTargetType.ALL_ASSIGNED_COHORTS) & Q(cohorts__id__in=enrolled_cohort_ids))
+                )
+            if visible_course_ids:
+                cond |= (
+                    Q(target_type=AnnouncementTargetType.COURSE_WIDE) & Q(course_id__in=visible_course_ids)
+                )
+            qs = qs.filter(cond)
+        else:
+            # Board Reviewer, Guest, Agent, Enterprise Admin: strictly PLATFORM_WIDE only
+            qs = qs.filter(target_type=AnnouncementTargetType.PLATFORM_WIDE)
+
+    if course_id:
+        qs = qs.filter(course_id=course_id)
+
+    if cohort_id:
+        if course_id:
+            qs = qs.filter(
+                Q(cohort_id=cohort_id)
+                | Q(cohorts__id=cohort_id)
+                | Q(target_type=AnnouncementTargetType.COURSE_WIDE)
+            )
+        else:
+            qs = qs.filter(Q(cohort_id=cohort_id) | Q(cohorts__id=cohort_id))
+
+    return qs.distinct().order_by("-is_pinned", "-created_at")
+
+
 class SupportAnnouncementsView(SuccessResponseMixin, APIView):
     """
     GET  /api/v1/lms/support/announcements/
-    Returns real, persisted announcements filtered by course and cohort visibility.
-    - Students see announcements targeted to their enrolled cohorts, or broadcast to all cohorts of their tutors, or course-wide.
-    - Tutors see announcements they authored, announcements targeting their assigned cohorts, or course-wide.
-    
+    Returns strictly role- and cohort-isolated LMS announcements.
+
     POST /api/v1/lms/support/announcements/
-    Allows tutors and training administrators to post an announcement targeted to:
-    - One specific cohort (SINGLE_COHORT)
-    - All cohorts assigned to the tutor (ALL_ASSIGNED_COHORTS)
+    - System Admin & Training Admin: PLATFORM_WIDE, COURSE_WIDE, SINGLE_COHORT, or ALL_ASSIGNED_COHORTS.
+    - Tutor: SINGLE_COHORT or ALL_ASSIGNED_COHORTS (strictly limited to their assigned cohorts).
+    - All other roles: 403 Forbidden.
     """
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request, *args, **kwargs):
-        user = request.user
-        course_id = request.query_params.get("course_id")
-        cohort_id = request.query_params.get("cohort_id")
-
-        qs = Announcement.objects.filter(is_deleted=False).select_related("author", "course", "cohort").prefetch_related("cohorts")
-
-        if course_id:
-            qs = qs.filter(course_id=course_id)
-
-        is_admin = (
-            user.is_staff
-            or getattr(user, "is_training_admin", False)
-            or getattr(user, "is_system_admin", False)
-            or getattr(user, "role", "") in ["SYSTEM_ADMIN", "TRAINING_ADMIN"]
+        course_id = request.query_params.get("course_id") or None
+        cohort_id = request.query_params.get("cohort_id") or None
+        qs = _visible_announcements_queryset(
+            request.user,
+            course_id=course_id,
+            cohort_id=cohort_id,
         )
-
-        if not is_admin:
-            is_tutor = getattr(user, "is_tutor", False) or getattr(user, "role", "") == "TUTOR"
-            if is_tutor:
-                assigned_cohort_ids = list(user.assigned_cohorts.filter(is_deleted=False).values_list("id", flat=True))
-                cond = (
-                    Q(author=user)
-                    | Q(cohort_id__in=assigned_cohort_ids)
-                    | Q(cohorts__in=assigned_cohort_ids)
-                    | Q(target_type=AnnouncementTargetType.COURSE_WIDE)
-                    | Q(target_type=AnnouncementTargetType.PLATFORM_WIDE)
-                    | Q(author__role="SYSTEM_ADMIN")
-                    | Q(author__is_superuser=True)
-                )
-                qs = qs.filter(cond)
-
-                if cohort_id:
-                    qs = qs.filter(
-                        Q(cohort_id=cohort_id)
-                        | (Q(target_type=AnnouncementTargetType.ALL_ASSIGNED_COHORTS) & Q(cohorts__id=cohort_id))
-                        | (Q(target_type=AnnouncementTargetType.ALL_ASSIGNED_COHORTS) & Q(author__assigned_cohorts__id=cohort_id))
-                        | Q(target_type=AnnouncementTargetType.PLATFORM_WIDE)
-                        | Q(author__role="SYSTEM_ADMIN")
-                    )
-            else:
-                # Student, Guest, Agent, Board Reviewer, Enterprise Admin
-                enrolled_cohort_ids = list(user.enrolled_cohorts.filter(is_deleted=False).values_list("id", flat=True)) if hasattr(user, "enrolled_cohorts") else []
-                cond = (
-                    Q(cohort_id__in=enrolled_cohort_ids)
-                    | Q(cohorts__in=enrolled_cohort_ids)
-                    | (Q(target_type=AnnouncementTargetType.ALL_ASSIGNED_COHORTS) & Q(author__assigned_cohorts__in=enrolled_cohort_ids))
-                    | Q(target_type=AnnouncementTargetType.COURSE_WIDE)
-                    | Q(target_type=AnnouncementTargetType.PLATFORM_WIDE)
-                    | Q(author__role="SYSTEM_ADMIN")
-                    | Q(author__is_superuser=True)
-                )
-                qs = qs.filter(cond)
-        else:
-            if cohort_id:
-                qs = qs.filter(
-                    Q(cohort_id=cohort_id)
-                    | Q(cohorts__id=cohort_id)
-                    | Q(target_type=AnnouncementTargetType.PLATFORM_WIDE)
-                    | Q(author__role="SYSTEM_ADMIN")
-                )
-
-        qs = qs.distinct().order_by("-is_pinned", "-created_at")
-        serializer = AnnouncementSerializer(qs, many=True)
+        serializer = AnnouncementSerializer(qs, many=True, context={"request": request})
         return self.success_response(data=serializer.data)
 
     def post(self, request, *args, **kwargs):
         user = request.user
-        is_system_admin = (
-            user.is_superuser
-            or getattr(user, "is_system_admin", False)
-            or getattr(user, "role", "") == "SYSTEM_ADMIN"
+        can_post = (
+            is_system_admin_user(user)
+            or is_training_admin_user(user)
+            or is_tutor_user(user)
         )
-        if not is_system_admin:
-            return Response(
-                {
-                    "success": False,
-                    "message": "Only System Administrators are permitted to create and publish help support messages, platform updates, and announcements. Training Administrators are not authorized to perform this action.",
-                },
-                status=status.HTTP_403_FORBIDDEN,
+        if not can_post:
+            return self.error_response(
+                code="PERMISSION_DENIED",
+                message="You do not have permission to post announcements.",
+                status_code=status.HTTP_403_FORBIDDEN,
             )
 
         serializer = AnnouncementCreateSerializer(data=request.data, context={"request": request})
         serializer.is_valid(raise_exception=True)
         announcement = serializer.save()
+        announcement = (
+            Announcement.objects.select_related("author", "course", "cohort")
+            .prefetch_related("cohorts")
+            .get(id=announcement.id)
+        )
         return self.success_response(
-            data=AnnouncementSerializer(announcement).data,
-            message="Support bulletin / announcement published successfully.",
+            data=AnnouncementSerializer(announcement, context={"request": request}).data,
+            message="Announcement published successfully.",
             status_code=status.HTTP_201_CREATED,
         )
 
 
 class SupportAnnouncementDetailView(SuccessResponseMixin, APIView):
     """
+    GET    /api/v1/lms/support/announcements/<uuid:pk>/
+    PATCH  /api/v1/lms/support/announcements/<uuid:pk>/
     DELETE /api/v1/lms/support/announcements/<uuid:pk>/
-    Delete an announcement. Only System Administrators or original author can delete.
     """
     permission_classes = [permissions.IsAuthenticated]
 
-    def delete(self, request, pk, *args, **kwargs):
-        announcement = Announcement.objects.filter(id=pk, is_deleted=False).first()
+    def get(self, request, pk, *args, **kwargs):
+        announcement = _visible_announcements_queryset(request.user).filter(id=pk).first()
         if not announcement:
-            return Response(
-                {"success": False, "message": "Announcement not found."},
-                status=status.HTTP_404_NOT_FOUND,
+            return self.error_response(
+                code="NOT_FOUND",
+                message="Announcement not found.",
+                status_code=status.HTTP_404_NOT_FOUND,
             )
-
-        is_system_admin = (
-            request.user.is_superuser
-            or getattr(request.user, "is_system_admin", False)
-            or getattr(request.user, "role", "") == "SYSTEM_ADMIN"
+        return self.success_response(
+            data=AnnouncementSerializer(announcement, context={"request": request}).data
         )
-        if announcement.author_id != request.user.id and not is_system_admin:
-            return Response(
-                {"success": False, "message": "Only System Administrators can delete support announcements."},
-                status=status.HTTP_403_FORBIDDEN,
+
+    def patch(self, request, pk, *args, **kwargs):
+        announcement = (
+            Announcement.objects.filter(id=pk, is_deleted=False)
+            .select_related("author", "course", "cohort")
+            .prefetch_related("cohorts")
+            .first()
+        )
+        if not announcement:
+            return self.error_response(
+                code="NOT_FOUND",
+                message="Announcement not found.",
+                status_code=status.HTTP_404_NOT_FOUND,
             )
 
-        announcement.is_deleted = True
-        announcement.save(update_fields=["is_deleted", "updated_at"])
+        if not can_manage_announcement(request.user, announcement):
+            return self.error_response(
+                code="PERMISSION_DENIED",
+                message="You do not have permission to edit this announcement.",
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
+
+        serializer = AnnouncementUpdateSerializer(
+            announcement,
+            data=request.data,
+            partial=True,
+            context={"request": request},
+        )
+        serializer.is_valid(raise_exception=True)
+        updated = serializer.save()
+        updated = (
+            Announcement.objects.select_related("author", "course", "cohort")
+            .prefetch_related("cohorts")
+            .get(id=updated.id)
+        )
+        return self.success_response(
+            data=AnnouncementSerializer(updated, context={"request": request}).data,
+            message="Announcement updated successfully.",
+        )
+
+    def delete(self, request, pk, *args, **kwargs):
+        announcement = (
+            Announcement.objects.filter(id=pk, is_deleted=False)
+            .select_related("author")
+            .first()
+        )
+        if not announcement:
+            return self.error_response(
+                code="NOT_FOUND",
+                message="Announcement not found.",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+
+        if not can_manage_announcement(request.user, announcement):
+            return self.error_response(
+                code="PERMISSION_DENIED",
+                message="You do not have permission to delete this announcement.",
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
+
+        announcement.delete(deleted_by=request.user)
         return self.success_response(message="Announcement deleted successfully.")

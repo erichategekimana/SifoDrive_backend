@@ -19,6 +19,7 @@ class SMSDeliveryResult:
     status: str = "PENDING"          # "SENT", "DELIVERED", "FAILED"
     raw_response: Dict[str, Any] = field(default_factory=dict)
     error_message: Optional[str] = None
+    log_id: Optional[str] = None
 
     def __post_init__(self):
         if self.success and not self.status:

@@ -28,12 +28,16 @@ class AdminUserListSerializer(serializers.ModelSerializer):
 
     def _get_profile(self, obj):
         if not hasattr(obj, "_admin_cached_profile"):
-            from apps.accounts.models import StudentProfile
-            obj._admin_cached_profile = (
-                StudentProfile.objects.select_related("reserved_cohort")
-                .filter(user=obj)
-                .first()
-            )
+            fields_cache = getattr(obj._state, "fields_cache", {})
+            if "student_profile" in fields_cache:
+                obj._admin_cached_profile = fields_cache["student_profile"]
+            else:
+                from apps.accounts.models import StudentProfile
+                obj._admin_cached_profile = (
+                    StudentProfile.objects.select_related("reserved_cohort")
+                    .filter(user=obj)
+                    .first()
+                )
         return obj._admin_cached_profile
 
     def get_tuition_payment_status(self, obj):
@@ -72,19 +76,26 @@ class AdminUserListSerializer(serializers.ModelSerializer):
         profile = self._get_profile(obj)
         return profile.reservation_expires_at.isoformat() if (profile and profile.reservation_expires_at) else None
 
+    def _get_first_cohort(self, obj):
+        if not hasattr(obj, "_admin_cached_first_cohort"):
+            try:
+                prefetched = getattr(obj, "_prefetched_objects_cache", {})
+                if "enrolled_cohorts" in prefetched:
+                    cohorts = prefetched["enrolled_cohorts"]
+                    obj._admin_cached_first_cohort = cohorts[0] if cohorts else None
+                else:
+                    obj._admin_cached_first_cohort = obj.enrolled_cohorts.first()
+            except Exception:
+                obj._admin_cached_first_cohort = None
+        return obj._admin_cached_first_cohort
+
     def get_cohort_name(self, obj):
-        try:
-            first_cohort = obj.enrolled_cohorts.first()
-            return first_cohort.name if first_cohort else None
-        except Exception:
-            return None
+        first_cohort = self._get_first_cohort(obj)
+        return first_cohort.name if first_cohort else None
 
     def get_cohort_id(self, obj):
-        try:
-            first_cohort = obj.enrolled_cohorts.first()
-            return str(first_cohort.id) if first_cohort else None
-        except Exception:
-            return None
+        first_cohort = self._get_first_cohort(obj)
+        return str(first_cohort.id) if first_cohort else None
 
     class Meta:
         model = User
@@ -193,10 +204,15 @@ class AdminCreateUserSerializer(serializers.ModelSerializer):
 
         if role == UserRole.STUDENT:
             try:
+                from apps.accounts.models import StudentProfile
                 from apps.live_classes.services import CohortService
-                CohortService.enroll_student_in_default_open_cohort(user)
+                from apps.payments.models import TuitionConfig
+
+                StudentProfile.objects.get_or_create(user=user)
+                hold_hours = TuitionConfig.get_active().seat_hold_hours
+                CohortService.reserve_seat_in_default_open_cohort(user, hold_hours=hold_hours)
             except Exception as e:
-                logger.warning("Could not auto-enroll created student into default open cohort: %s", e)
+                logger.warning("Could not reserve seat for admin-created student: %s", e)
 
         return user
 

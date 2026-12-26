@@ -58,7 +58,9 @@ class AdminExamSessionListView(SuccessResponseMixin, APIView):
         date_from = (params.get("date_from") or "").strip()
         date_to = (params.get("date_to") or "").strip()
 
-        qs = ExamSession.objects.select_related("student", "cohort", "exam", "certificate").order_by("-created_at")
+        qs = ExamSession.objects.select_related(
+            "student", "cohort", "exam", "certificate", "board_reviewer", "training_admin"
+        ).order_by("-created_at")
         if cohort_id and cohort_id != "ALL":
             qs = qs.filter(cohort_id=cohort_id)
         if stage and stage.upper() != "ALL":
@@ -273,17 +275,18 @@ class AdminExamAnalyticsView(SuccessResponseMixin, APIView):
 
     @staticmethod
     def _summarize_group(qs):
-        submitted = qs.filter(score__isnull=False)
-        agg = submitted.aggregate(
-            submitted_count=Count("id"),
-            passed_count=Count("id", filter=Q(passed=True)),
-            failed_count=Count("id", filter=Q(passed=False)),
-            avg_score=Avg("score"),
+        agg = qs.aggregate(
+            total_count=Count("id"),
+            submitted_count=Count("id", filter=Q(score__isnull=False)),
+            passed_count=Count("id", filter=Q(score__isnull=False, passed=True)),
+            failed_count=Count("id", filter=Q(score__isnull=False, passed=False)),
+            avg_score=Avg("score", filter=Q(score__isnull=False)),
+            flagged_count=Count("id", filter=Q(status="FLAGGED") | Q(violation_count__gt=0)),
         )
+        total_count = agg["total_count"] or 0
         sub_count = agg["submitted_count"] or 0
         passed_count = agg["passed_count"] or 0
-        flagged_count = qs.filter(Q(status="FLAGGED") | Q(violation_count__gt=0)).count()
-        total_count = qs.count()
+        flagged_count = agg["flagged_count"] or 0
         return {
             "total": total_count,
             "submitted": sub_count,
@@ -308,15 +311,15 @@ class AdminExamAnalyticsView(SuccessResponseMixin, APIView):
         student_qs = base_qs.filter(track__in=TRACK_GROUPS["STUDENT_GROUP"])
         public_qs = base_qs.filter(track__in=TRACK_GROUPS["PUBLIC_GROUP"])
 
-        stage_counts = {
-            "board_review": student_qs.filter(status__in=("BOARD_REVIEW", "SUBMITTED")).count(),
-            "flagged": student_qs.filter(status="FLAGGED").count(),
-            "training_review": student_qs.filter(status="TRAINING_REVIEW").count(),
-            "system_review": student_qs.filter(status="SYSTEM_REVIEW").count(),
-            "approved": student_qs.filter(status="APPROVED").count(),
-            "published": student_qs.filter(Q(status="PUBLISHED") | Q(is_published=True)).count(),
-            "rejected": student_qs.filter(status="REJECTED").count(),
-        }
+        stage_counts = student_qs.aggregate(
+            board_review=Count("id", filter=Q(status__in=("BOARD_REVIEW", "SUBMITTED"))),
+            flagged=Count("id", filter=Q(status="FLAGGED")),
+            training_review=Count("id", filter=Q(status="TRAINING_REVIEW")),
+            system_review=Count("id", filter=Q(status="SYSTEM_REVIEW")),
+            approved=Count("id", filter=Q(status="APPROVED")),
+            published=Count("id", filter=Q(status="PUBLISHED") | Q(is_published=True)),
+            rejected=Count("id", filter=Q(status="REJECTED")),
+        )
 
         violation_qs = ProctoringEvent.objects.filter(is_violation=True)
         if date_from:

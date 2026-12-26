@@ -36,6 +36,9 @@ from apps.accounts.views.profile_views import (
     UserProfileView,
     StudentProfileView,
     StudentEligibilityView,
+    UserDataExportView,
+    UserDataErasureView,
+    WithdrawPrivacyConsentView,
 )
 
 # Admin user management
@@ -64,6 +67,7 @@ from apps.accounts.views.agent_views import (
     AgentClientsListView,
     AgentPayoutRequestView,
     StaffDirectMessageView,
+    AgentApplicationSubmitView,
 )
 
 # Tutor / Instructor
@@ -79,6 +83,9 @@ from apps.accounts.views.enterprise_views import (
     EnterpriseProfileView,
     EnterpriseStudentsListView,
     EnterpriseBulkEnrollView,
+    EnterpriseRegistrationCreateView,
+    AdminEnterpriseRegistrationListView,
+    AdminEnterpriseRegistrationDetailView,
 )
 
 # Board Reviewer / Integrity Examiner
@@ -114,6 +121,9 @@ __all__ = [
     "UserProfileView",
     "StudentProfileView",
     "StudentEligibilityView",
+    "UserDataExportView",
+    "UserDataErasureView",
+    "WithdrawPrivacyConsentView",
     # Admin
     "UserListView",
     "AdminDashboardStatsView",
@@ -132,6 +142,7 @@ __all__ = [
     "AgentMonthlyPayoutView",
     "AgentOnboardClientView",
     "AgentFacilitateServiceView",
+    "AgentApplicationSubmitView",
     # Tutor
     "TutorStatsView",
     "TutorProfileView",
@@ -141,6 +152,9 @@ __all__ = [
     "EnterpriseProfileView",
     "EnterpriseStudentsListView",
     "EnterpriseBulkEnrollView",
+    "EnterpriseRegistrationCreateView",
+    "AdminEnterpriseRegistrationListView",
+    "AdminEnterpriseRegistrationDetailView",
     # Reviewer
     "ReviewerStatsView",
     "ReviewerProfileView",

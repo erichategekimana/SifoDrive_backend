@@ -15,6 +15,7 @@ logger = logging.getLogger("apps.notifications.tasks")
 
 @shared_task(
     bind=True,
+    ignore_result=True,
     autoretry_for=(Exception,),
     retry_backoff=True,
     retry_kwargs={"max_retries": 3},
@@ -108,7 +109,14 @@ def send_bulk_notification_task(
 
     for i in range(0, len(recipient_ids), batch_size):
         chunk_ids = recipient_ids[i:i + batch_size]
-        users = User.objects.filter(id__in=chunk_ids)
+        users = list(User.objects.filter(id__in=chunk_ids).select_related("notification_preferences"))
+        user_prefs_by_id = {}
+        for user in users:
+            try:
+                prefs = user.notification_preferences
+                user_prefs_by_id[user.id] = (prefs.sms_enabled, prefs.preferred_language or "rw")
+            except Exception:
+                user_prefs_by_id[user.id] = (True, "rw")
 
         notifications_to_create = [
             Notification(
@@ -124,7 +132,7 @@ def send_bulk_notification_task(
                 body_rw=body_rw or body,
                 action_url=action_url,
                 status=NotificationStatus.DELIVERED if channel == "IN_APP" else NotificationStatus.PENDING,
-                sent_at=now,
+                sent_at=now if channel == "IN_APP" else None,
             )
             for user in users
         ]
@@ -134,11 +142,18 @@ def send_bulk_notification_task(
         if channel == "SMS":
             from apps.notifications.services import SMSDispatcherService
             for notif in created_notifications:
+                sms_enabled, pref_lang = user_prefs_by_id.get(notif.recipient_id, (True, "rw"))
+                if not sms_enabled:
+                    notif.status = NotificationStatus.DELIVERED
+                    notif.sent_at = timezone.now()
+                    notif.save(update_fields=["status", "sent_at", "updated_at"])
+                    continue
                 if notif.recipient_phone:
+                    sms_text = (notif.body_rw or notif.body) if pref_lang == "rw" else notif.body
                     try:
                         res = SMSDispatcherService.send_sms(
                             phone_number=notif.recipient_phone,
-                            message=notif.body,
+                            message=sms_text,
                             message_type="GENERAL",
                             parent_notification=notif,
                         )
@@ -149,7 +164,14 @@ def send_bulk_notification_task(
                             notif.status = NotificationStatus.FAILED
                         notif.save(update_fields=["status", "sent_at", "updated_at"])
                     except Exception as exc:
-                        logger.error("Failed sending SMS to %s: %s", notif.recipient_phone, exc)
+                        from apps.core.utils import PhoneNumberUtils
+                        logger.error(
+                            "Failed sending SMS to %s: %s",
+                            PhoneNumberUtils.obfuscate(notif.recipient_phone or ""),
+                            exc,
+                        )
+                        notif.status = NotificationStatus.FAILED
+                        notif.save(update_fields=["status", "updated_at"])
 
 
 @shared_task(name="notifications.cleanup_old_sms_logs")

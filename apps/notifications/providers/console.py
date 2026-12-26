@@ -7,6 +7,8 @@ Outputs formatted SMS message blocks to Python logging and returns simulated suc
 
 import logging
 import uuid
+from django.conf import settings
+from apps.core.utils import PhoneNumberUtils, redact_otp_in_text
 from apps.notifications.providers.base import BaseSMSProvider, SMSDeliveryResult
 
 logger = logging.getLogger("apps.notifications.sms.console")
@@ -25,7 +27,9 @@ class ConsoleSMSProvider(BaseSMSProvider):
         sender_id: str = "SIFO_DRIVE",
     ) -> SMSDeliveryResult:
         simulated_id = f"mock-sms-{uuid.uuid4().hex[:12]}"
-        
+        display_body = message if settings.DEBUG else redact_otp_in_text(message)
+        display_recipient = recipient if settings.DEBUG else PhoneNumberUtils.obfuscate(recipient)
+
         logger.info(
             "\n"
             "┌──────────────────────────────────────────────────────────\n"
@@ -36,9 +40,9 @@ class ConsoleSMSProvider(BaseSMSProvider):
             "│ Body:      %s\n"
             "└──────────────────────────────────────────────────────────",
             sender_id,
-            recipient,
+            display_recipient,
             simulated_id,
-            message,
+            display_body,
         )
 
         return SMSDeliveryResult(
@@ -47,8 +51,7 @@ class ConsoleSMSProvider(BaseSMSProvider):
             status="SENT",
             raw_response={
                 "provider": "console",
-                "recipient": recipient,
+                "recipient": PhoneNumberUtils.obfuscate(recipient),
                 "sender_id": sender_id,
-                "message": message,
             },
         )

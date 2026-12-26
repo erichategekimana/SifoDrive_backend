@@ -20,13 +20,37 @@ from apps.lms.serializers.discussion_serializers import (
 )
 
 
-def is_user_tutor_or_admin(user) -> bool:
-    return (
-        getattr(user, "is_tutor", False)
-        or getattr(user, "role", "") in ["TUTOR", "SYSTEM_ADMIN", "TRAINING_ADMIN"]
-        or user.is_staff
-        or user.is_superuser
+def is_user_admin(user) -> bool:
+    return bool(
+        user
+        and user.is_authenticated
+        and (
+            user.is_superuser
+            or getattr(user, "role", "") in ("SYSTEM_ADMIN", "TRAINING_ADMIN")
+        )
     )
+
+
+def is_user_tutor_or_admin(user, course=None) -> bool:
+    if is_user_admin(user):
+        return True
+    if getattr(user, "role", "") == "TUTOR":
+        if course is None:
+            return True
+        from apps.lms.models import TutorCourseAssignment
+        return TutorCourseAssignment.objects.filter(
+            tutor=user, course=course, is_active=True
+        ).exists()
+    return False
+
+
+def _ensure_course_access(user, course) -> None:
+    if is_user_tutor_or_admin(user, course=course):
+        return
+    from apps.lms.services import ContentGateService
+    from rest_framework.exceptions import PermissionDenied
+    if not ContentGateService.get_visible_courses(user).filter(id=course.id).exists():
+        raise PermissionDenied("You do not have access to this course's discussions.")
 
 
 class CourseDiscussionListCreateView(SuccessResponseMixin, APIView):
@@ -40,18 +64,13 @@ class CourseDiscussionListCreateView(SuccessResponseMixin, APIView):
     permission_classes = [IsAuthenticated]
 
     def _ensure_course_access(self, user, course):
-        if is_user_tutor_or_admin(user):
-            return
-        from apps.lms.services import ContentGateService
-        from rest_framework.exceptions import PermissionDenied
-        if not ContentGateService.get_visible_courses(user).filter(id=course.id).exists():
-            raise PermissionDenied("You do not have access to this course's discussions.")
+        _ensure_course_access(user, course)
 
     def get(self, request, course_id, *args, **kwargs):
         course = get_object_or_404(Course, id=course_id, is_deleted=False)
         self._ensure_course_access(request.user, course)
 
-        is_moderator = is_user_tutor_or_admin(request.user)
+        is_moderator = is_user_tutor_or_admin(request.user, course=course)
         topic_filter = Q(course=course, is_deleted=False)
         if not is_moderator:
             topic_filter &= Q(is_locked=False)
@@ -74,8 +93,7 @@ class CourseDiscussionListCreateView(SuccessResponseMixin, APIView):
         self._ensure_course_access(request.user, course)
 
         serializer = DiscussionTopicCreateSerializer(data=request.data)
-        if not serializer.is_valid():
-            return self.validation_error(serializer.errors)
+        serializer.is_valid(raise_exception=True)
 
         validated = serializer.validated_data
         topic = DiscussionTopic.objects.create(
@@ -83,7 +101,7 @@ class CourseDiscussionListCreateView(SuccessResponseMixin, APIView):
             author=request.user,
             title=validated["title"].strip(),
             content=validated["content"].strip(),
-            is_pinned=validated.get("is_pinned", False) and is_user_tutor_or_admin(request.user),
+            is_pinned=validated.get("is_pinned", False) and is_user_tutor_or_admin(request.user, course=course),
         )
 
         output_serializer = DiscussionTopicSerializer(topic, context={"request": request})
@@ -111,8 +129,9 @@ class DiscussionDetailView(SuccessResponseMixin, APIView):
             id=topic_id,
             is_deleted=False,
         )
+        _ensure_course_access(request.user, topic.course)
 
-        is_moderator = is_user_tutor_or_admin(request.user)
+        is_moderator = is_user_tutor_or_admin(request.user, course=topic.course)
         if topic.is_locked and not is_moderator:
             return self.error_response(
                 code="NOT_FOUND",
@@ -127,9 +146,9 @@ class DiscussionDetailView(SuccessResponseMixin, APIView):
         return self.success_response(data=serializer.data)
 
     def delete(self, request, topic_id, *args, **kwargs):
-        topic = get_object_or_404(DiscussionTopic, id=topic_id, is_deleted=False)
+        topic = get_object_or_404(DiscussionTopic.objects.select_related("course"), id=topic_id, is_deleted=False)
 
-        is_moderator = is_user_tutor_or_admin(request.user)
+        is_moderator = is_user_tutor_or_admin(request.user, course=topic.course)
         if not is_moderator and topic.author_id != request.user.id:
             return self.error_response(
                 code="FORBIDDEN",
@@ -147,18 +166,18 @@ class DiscussionDetailView(SuccessResponseMixin, APIView):
 class DiscussionLockToggleView(SuccessResponseMixin, APIView):
     """
     POST /api/v1/lms/discussions/<topic_id>/toggle-lock/
-         Tutors can lock or unlock discussion topics.
+         Tutors can lock or unlock discussion topics in courses they teach.
     """
 
     permission_classes = [IsAuthenticated]
 
     def post(self, request, topic_id, *args, **kwargs):
-        topic = get_object_or_404(DiscussionTopic, id=topic_id, is_deleted=False)
+        topic = get_object_or_404(DiscussionTopic.objects.select_related("course"), id=topic_id, is_deleted=False)
 
-        if not is_user_tutor_or_admin(request.user):
+        if not is_user_tutor_or_admin(request.user, course=topic.course):
             return self.error_response(
                 code="FORBIDDEN",
-                message="Only tutors and instructors can lock or unlock discussion topics.",
+                message="Only assigned tutors and administrators can lock or unlock discussion topics.",
                 status_code=status.HTTP_403_FORBIDDEN,
             )
 
@@ -182,8 +201,9 @@ class DiscussionTopicLikeToggleView(SuccessResponseMixin, APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, topic_id, *args, **kwargs):
-        topic = get_object_or_404(DiscussionTopic, id=topic_id, is_deleted=False)
-        is_moderator = is_user_tutor_or_admin(request.user)
+        topic = get_object_or_404(DiscussionTopic.objects.select_related("course"), id=topic_id, is_deleted=False)
+        _ensure_course_access(request.user, topic.course)
+        is_moderator = is_user_tutor_or_admin(request.user, course=topic.course)
         if topic.is_locked and not is_moderator:
             return self.error_response(
                 code="NOT_FOUND",
@@ -216,9 +236,10 @@ class DiscussionReplyCreateView(SuccessResponseMixin, APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, topic_id, *args, **kwargs):
-        topic = get_object_or_404(DiscussionTopic, id=topic_id, is_deleted=False)
+        topic = get_object_or_404(DiscussionTopic.objects.select_related("course"), id=topic_id, is_deleted=False)
+        _ensure_course_access(request.user, topic.course)
 
-        is_moderator = is_user_tutor_or_admin(request.user)
+        is_moderator = is_user_tutor_or_admin(request.user, course=topic.course)
         if topic.is_locked and not is_moderator:
             return self.error_response(
                 code="NOT_FOUND",
@@ -227,8 +248,7 @@ class DiscussionReplyCreateView(SuccessResponseMixin, APIView):
             )
 
         serializer = DiscussionReplyCreateSerializer(data=request.data)
-        if not serializer.is_valid():
-            return self.validation_error(serializer.errors)
+        serializer.is_valid(raise_exception=True)
 
         validated = serializer.validated_data
         parent = None
@@ -265,8 +285,9 @@ class DiscussionReplyLikeToggleView(SuccessResponseMixin, APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, topic_id, reply_id, *args, **kwargs):
-        topic = get_object_or_404(DiscussionTopic, id=topic_id, is_deleted=False)
-        is_moderator = is_user_tutor_or_admin(request.user)
+        topic = get_object_or_404(DiscussionTopic.objects.select_related("course"), id=topic_id, is_deleted=False)
+        _ensure_course_access(request.user, topic.course)
+        is_moderator = is_user_tutor_or_admin(request.user, course=topic.course)
         if topic.is_locked and not is_moderator:
             return self.error_response(
                 code="NOT_FOUND",
@@ -298,20 +319,20 @@ class DiscussionReplyLikeToggleView(SuccessResponseMixin, APIView):
 class DiscussionReplyDeleteView(SuccessResponseMixin, APIView):
     """
     DELETE /api/v1/lms/discussions/<topic_id>/replies/<reply_id>/
-           Delete a reply. Tutors, admins, or reply authors can delete.
+           Delete a reply. Assigned tutors, admins, or reply authors can delete.
     """
 
     permission_classes = [IsAuthenticated]
 
     def delete(self, request, topic_id, reply_id, *args, **kwargs):
         reply = get_object_or_404(
-            DiscussionReply,
+            DiscussionReply.objects.select_related("topic__course"),
             id=reply_id,
             topic_id=topic_id,
             is_deleted=False,
         )
 
-        is_moderator = is_user_tutor_or_admin(request.user)
+        is_moderator = is_user_tutor_or_admin(request.user, course=reply.topic.course)
         if not is_moderator and reply.author_id != request.user.id:
             return self.error_response(
                 code="FORBIDDEN",

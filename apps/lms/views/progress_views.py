@@ -76,35 +76,67 @@ class MarkLessonCompleteView(SuccessResponseMixin, APIView):
 
 
 class RecordQuizAttemptView(SuccessResponseMixin, APIView):
-    """POST /lms/progress/quiz/ — Record a quiz attempt result. Student role required."""
+    """
+    POST /lms/progress/quiz/ — Server-side graded quiz lesson attempt.
+    Never trusts client-supplied `score`; computes score strictly from submitted `answers`
+    against LessonQuestion records on the server.
+    """
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, *args, **kwargs):
         if request.user.role != UserRole.STUDENT:
             raise PermissionDenied("Only enrolled students can take quizzes.")
-        serializer = RecordQuizAttemptSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
+        lesson_id = request.data.get("lesson_id")
+        if not lesson_id:
+            raise ValidationError({"lesson_id": "This field is required."})
         try:
             lesson = Lesson.objects.get(
-                pk=serializer.validated_data["lesson_id"],
+                pk=lesson_id,
                 lesson_type="QUIZ",
             )
         except Lesson.DoesNotExist:
             raise NotFound("Quiz lesson not found.")
         if not ContentGateService.can_access_lesson(request.user, lesson):
             raise PermissionDenied("You do not have access to this quiz.")
+
+        answers = request.data.get("answers")
+        if not isinstance(answers, dict):
+            raise ValidationError(
+                {"answers": "Quiz answers must be submitted for server-side grading (client-supplied scores are not accepted)."}
+            )
+
+        lesson_questions = list(
+            lesson.lesson_questions.filter(question__is_active=True).select_related("question")
+        )
+        if not lesson_questions:
+            raise ValidationError("This quiz lesson has no active questions configured.")
+
+        correct = 0
+        for lq in lesson_questions:
+            q = lq.question
+            submitted = (
+                answers.get(str(q.id))
+                or answers.get(str(lq.id))
+                or answers.get(str(lq.sort_order))
+            )
+            if submitted and str(submitted).strip().upper() == (q.correct_option or "").strip().upper():
+                correct += 1
+
+        computed_score = round((correct / len(lesson_questions)) * 100.0, 2)
+        time_spent = max(0, int(request.data.get("time_spent_seconds", 0) or 0))
+
         try:
             progress = ProgressService.record_quiz_attempt(
                 student=request.user,
                 lesson=lesson,
-                score=serializer.validated_data["score"],
-                time_spent_seconds=serializer.validated_data["time_spent_seconds"],
+                score=computed_score,
+                time_spent_seconds=time_spent,
             )
         except ValueError as exc:
             raise ValidationError(str(exc))
         return self.success_response(
             data=StudentProgressSerializer(progress).data,
-            message="Quiz attempt recorded.",
+            message="Quiz attempt graded and recorded.",
         )
 
 

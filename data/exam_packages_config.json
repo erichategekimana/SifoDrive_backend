@@ -58,9 +58,12 @@
     "default_exams": 1,
     "price_per_exam_rwf": 50000,
     "price_rwf": 50000,
+    "weekly_price_rwf": 15000,
+    "monthly_price_rwf": 50000,
+    "annual_price_rwf": 500000,
     "badge": "Enterprise",
-    "is_active": false,
-    "isActive": false,
+    "is_active": true,
+    "isActive": true,
     "description": "Unlimited practice exam attempts for driving schools, academies, and institutional cohorts.",
     "interval": "Monthly / Academy"
   }

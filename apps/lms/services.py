@@ -87,8 +87,11 @@ class ContentGateService:
         if user_role == UserRole.GUEST:
             return False
 
-        # Regular lesson: check cohort module unlock for students
+        # Regular lesson: check active tuition + cohort module unlock for students
         if user_role == UserRole.STUDENT:
+            from apps.payments.services.payment_service import PaymentService
+            if not PaymentService.has_active_tuition(user):
+                return False
             from .models import CohortModuleRelease
             cohort_ids = list(user.enrolled_cohorts.filter(is_active=True).values_list("id", flat=True))
             if not cohort_ids:
@@ -101,10 +104,10 @@ class ContentGateService:
                 is_published=True,
                 is_locked=False,
             ).exists()
-            if not is_unlocked:
-                return False
+            return bool(is_unlocked)
 
-        return True
+        # Deny-by-default for non-student, non-staff roles (AGENT, ENTERPRISE_ADMIN, etc.)
+        return False
 
     @classmethod
     def get_visible_courses(cls, user) -> QuerySet:
@@ -147,6 +150,10 @@ class ContentGateService:
         if user.role == UserRole.STUDENT:
             from django.db.models import Q
             from django.utils import timezone
+            from apps.payments.services.payment_service import PaymentService
+
+            if not PaymentService.has_active_tuition(user):
+                return Course.objects.none()
 
             today = timezone.now().date()
             cohorts = user.enrolled_cohorts.filter(is_active=True).filter(
@@ -207,6 +214,9 @@ class ContentGateService:
 
         # For students: strictly only show modules released and unlocked by tutor for their cohort
         if user and user.is_authenticated and user.role == UserRole.STUDENT:
+            from apps.payments.services.payment_service import PaymentService
+            if not PaymentService.has_active_tuition(user):
+                return course.modules.none()
             from .models import CohortModuleRelease
             cohort_ids = list(user.enrolled_cohorts.filter(is_active=True).values_list("id", flat=True))
             if not cohort_ids:
@@ -221,11 +231,8 @@ class ContentGateService:
             ).values_list("module_id", flat=True)
             return qs.filter(id__in=unlocked_module_ids)
 
-        # Guests and anonymous users cannot see student-only modules
-        if not (user and user.is_authenticated) or user.role == UserRole.GUEST:
-            qs = qs.filter(is_student_only=False)
-
-        return qs
+        # Guests, anonymous users, and non-student non-staff roles cannot see student-only modules
+        return qs.filter(is_student_only=False)
 
     @classmethod
     def get_visible_lessons(cls, module, user) -> QuerySet:
@@ -260,6 +267,9 @@ class ContentGateService:
             return qs.filter(is_free_preview=True)
 
         if is_student:
+            from apps.payments.services.payment_service import PaymentService
+            if not PaymentService.has_active_tuition(user):
+                return qs.filter(is_free_preview=True, is_student_only=False)
             from .models import CohortModuleRelease
             cohort_ids = list(user.enrolled_cohorts.filter(is_active=True).values_list("id", flat=True))
             if not cohort_ids:
@@ -391,30 +401,47 @@ class ProgressService:
         lessons = Lesson.objects.filter(**lesson_filter)
         total = lessons.count()
 
-        progress_qs = StudentProgress.objects.filter(
+        from django.db.models import Avg, Count, ExpressionWrapper, F, FloatField, Q, Sum
+        from django.db.models.functions import Cast
+
+        progress_agg = StudentProgress.objects.filter(
             student=user,
             lesson__in=lessons,
+        ).aggregate(
+            completed=Count("id", filter=Q(is_completed=True)),
+            total_seconds=Sum("time_spent_seconds"),
         )
-
-        completed_qs = progress_qs.filter(is_completed=True)
-        completed = completed_qs.count()
+        completed = progress_agg["completed"] or 0
+        total_seconds = progress_agg["total_seconds"] or 0
         overall_pct = round((completed / total * 100), 1) if total else 0.0
 
-        total_seconds = sum(p.time_spent_seconds for p in progress_qs)
-        foundational_pct = round(cls.get_foundational_completion(user, course=course) * 100, 1)
+        foundational_lessons = lessons.filter(module__is_foundational=True)
+        found_total = foundational_lessons.count()
+        if found_total == 0:
+            foundational_pct = 100.0 if total == 0 else overall_pct
+        else:
+            found_completed = StudentProgress.objects.filter(
+                student=user,
+                lesson__in=foundational_lessons,
+                is_completed=True,
+            ).count()
+            foundational_pct = round((found_completed / found_total) * 100, 1)
 
         quiz_qs = QuizSubmission.objects.filter(student=user)
         if course is not None:
             quiz_qs = quiz_qs.filter(quiz__course=course)
-        quizzes_taken = quiz_qs.count()
-        graded_quizzes = list(quiz_qs.filter(is_graded=True, score__isnull=False, total_score__gt=0))
-        if graded_quizzes:
-            avg_quiz = round(
-                sum(float(q.score) / float(q.total_score) * 100.0 for q in graded_quizzes) / len(graded_quizzes),
-                1,
-            )
-        else:
-            avg_quiz = 0.0
+        quiz_agg = quiz_qs.aggregate(
+            quizzes_taken=Count("id"),
+            avg_quiz=Avg(
+                ExpressionWrapper(
+                    Cast(F("score"), FloatField()) * 100.0 / Cast(F("total_score"), FloatField()),
+                    output_field=FloatField(),
+                ),
+                filter=Q(is_graded=True, score__isnull=False, total_score__gt=0),
+            ),
+        )
+        quizzes_taken = quiz_agg["quizzes_taken"] or 0
+        avg_quiz = round(float(quiz_agg["avg_quiz"]), 1) if quiz_agg["avg_quiz"] is not None else 0.0
 
         return {
             "total_lessons":      total,

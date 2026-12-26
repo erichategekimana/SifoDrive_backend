@@ -173,11 +173,31 @@ class BookingService:
             request=request,
         )
 
-        # 11. Send Confirmation Notifications
+        # 11. Send Automated Confirmation SMS (non-blocking, respects template toggle)
         try:
-            NotificationService.send_irembo_booking_queued(
-                user=applicant,
-                application_number=booking.ticket_number,
+            from apps.notifications.models import NotificationType
+
+            applicant_name = (
+                f"{booking.first_name} {booking.last_name}".strip()
+                or applicant.get_full_name()
+                or applicant.phone_number
+            )
+            service_label = (
+                f"Irembo ({booking.get_license_category_display()})"
+                if booking.license_category
+                else "Sifo Drive Service"
+            )
+            NotificationService.trigger_automated_sms(
+                notification_type=NotificationType.SERVICE_BOOKED,
+                phone_number=booking.phone_number or applicant.phone_number,
+                recipient=applicant,
+                context={
+                    "name": applicant_name,
+                    "service_name": service_label,
+                    "reference": booking.ticket_number,
+                    "application_number": booking.ticket_number,
+                },
+                action_url="/irembo/queue",
             )
         except Exception as exc:
             logger.warning("Notification dispatch failed for booking %s: %s", booking.ticket_number, exc)
@@ -387,21 +407,21 @@ class BookingService:
         Securely decrypt National ID for authorized administrators or the applicant themselves.
         Mandatory audit logging compliant with Rwanda Law No 058/2021.
         """
-        is_owner = booking.applicant == requesting_user
-        is_admin = requesting_user.is_staff or getattr(requesting_user, "role", None) in (
-            "SYSTEM_ADMIN", "ENTERPRISE_ADMIN", "BOARD_REVIEWER"
-        )
+        is_owner = booking.applicant_id == requesting_user.id
+        is_assigned_agent = booking.assigned_agent_id == requesting_user.id
+        is_sys_admin = requesting_user.is_superuser or getattr(requesting_user, "role", None) == "SYSTEM_ADMIN"
 
-        if not (is_owner or is_admin):
+        if not (is_owner or is_assigned_agent or is_sys_admin):
             raise PermissionDeniedException("Unauthorized to access applicant National ID.")
 
         nid = booking.get_decrypted_national_id()
 
-        # Audit log citizen PII access
-        AuditService.log_nid_access(
-            actor=requesting_user,
-            target_user=booking.applicant,
-            purpose=f"View National ID for booking {booking.ticket_number}",
-            request=request,
-        )
+        # Audit log citizen PII access (Rwanda Law No. 058/2021)
+        if not is_owner:
+            AuditService.log_nid_access(
+                accessing_user=requesting_user,
+                target_user=booking.applicant,
+                reason=f"View National ID for booking {booking.ticket_number}",
+                request=request,
+            )
         return nid

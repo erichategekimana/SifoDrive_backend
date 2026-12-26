@@ -54,13 +54,18 @@ class NotificationSerializer(serializers.ModelSerializer):
         ]
 
     def _get_lang(self) -> str:
+        cached = self.context.get("_notif_lang")
+        if cached is not None:
+            return cached
+        lang = "rw"
         request = self.context.get("request")
         if request and request.user and request.user.is_authenticated:
             try:
-                return request.user.notification_preferences.preferred_language
+                lang = request.user.notification_preferences.preferred_language
             except Exception:
                 pass
-        return "rw"
+        self.context["_notif_lang"] = lang
+        return lang
 
     def get_localized_title(self, obj: Notification) -> str:
         return obj.get_localized_title(self._get_lang())

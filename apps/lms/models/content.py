@@ -137,6 +137,10 @@ class Module(OrderedModel):
 
     @property
     def lesson_count(self) -> int:
+        if "_lesson_count" in self.__dict__:
+            return int(self.__dict__["_lesson_count"])
+        if "_visible_lessons" in self.__dict__:
+            return len(self.__dict__["_visible_lessons"])
         return self.lessons.filter(is_deleted=False).count()
 
     def publish(self, published_by=None) -> None:
@@ -260,11 +264,17 @@ class Lesson(OrderedModel):
     @property
     def question_count(self) -> int:
         """Number of quiz questions attached to this lesson (QUIZ type only)."""
+        if "_question_count" in self.__dict__:
+            return int(self.__dict__["_question_count"])
         return self.lesson_questions.filter(question__is_active=True).count()
 
     @property
     def content_count(self) -> int:
         """Number of modular content blocks attached to this lesson."""
+        if "_content_count" in self.__dict__:
+            return int(self.__dict__["_content_count"])
+        if "contents" in getattr(self, "_prefetched_objects_cache", {}):
+            return len(self._prefetched_objects_cache["contents"])
         return self.contents.count()
 
     def can_access(self, user) -> bool:

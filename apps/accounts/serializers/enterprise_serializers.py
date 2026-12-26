@@ -23,7 +23,9 @@ class EnterpriseProfileSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = [
             "id",
+            "school_name",
             "registration_number",
+            "concurrent_station_quota",
             "is_verified_school",
             "created_at",
             "updated_at",
@@ -63,4 +65,5 @@ class EnterpriseBulkEnrollSerializer(serializers.Serializer):
     students = serializers.ListField(
         child=StudentBulkItemSerializer(),
         allow_empty=False,
+        max_length=100,
     )

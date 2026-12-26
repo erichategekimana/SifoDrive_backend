@@ -51,7 +51,11 @@ class UserListView(SuccessResponseMixin, generics.ListAPIView):
     ordering = ["-created_at"]
 
     def get_queryset(self):
-        qs = User.objects.all().select_related("assigned_tutor").prefetch_related("enrolled_cohorts")
+        qs = (
+            User.objects.all()
+            .select_related("assigned_tutor", "student_profile", "student_profile__reserved_cohort")
+            .prefetch_related("enrolled_cohorts")
+        )
         if self.request.user.role == UserRole.TRAINING_ADMIN:
             qs = qs.exclude(role=UserRole.SYSTEM_ADMIN)
         return qs
@@ -65,26 +69,32 @@ class AdminDashboardStatsView(SuccessResponseMixin, APIView):
     permission_classes = [IsTrainingAdminOrAbove]
 
     def get(self, request, *args, **kwargs):
+        from django.db.models import Count, Q
         from apps.accounts.models import User
         from apps.booking.models import BookingApplication, BookingState
         from apps.examinations.models import ExamSession
         from apps.lms.models import Course
 
-        total_registered_users = User.objects.count()
-        enrolled_students = User.objects.filter(role=UserRole.STUDENT).count()
-        total_booking_orders = BookingApplication.objects.count()
+        user_stats = User.objects.aggregate(
+            total=Count("id"),
+            students=Count("id", filter=Q(role=UserRole.STUDENT)),
+        )
+        booking_stats = BookingApplication.objects.aggregate(
+            total=Count("id"),
+            completed_applicants=Count(
+                "applicant",
+                filter=Q(state=BookingState.COMPLETED),
+                distinct=True,
+            ),
+        )
         lms_courses = Course.objects.filter(is_deleted=False).count()
-
         graduated_from_exams = ExamSession.objects.filter(passed=True).values("student").distinct().count()
-        completed_bookings = BookingApplication.objects.filter(
-            state=BookingState.COMPLETED
-        ).values("applicant").distinct().count()
-        total_graduated_students = max(graduated_from_exams, completed_bookings)
+        total_graduated_students = max(graduated_from_exams, booking_stats["completed_applicants"] or 0)
 
         return self.success_response(data={
-            "total_registered_users": total_registered_users,
-            "total_booking_orders": total_booking_orders,
-            "enrolled_students": enrolled_students,
+            "total_registered_users": user_stats["total"] or 0,
+            "total_booking_orders": booking_stats["total"] or 0,
+            "enrolled_students": user_stats["students"] or 0,
             "total_graduated_students": total_graduated_students,
             "lms_courses": lms_courses,
         })

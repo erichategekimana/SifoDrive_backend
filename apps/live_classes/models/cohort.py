@@ -118,6 +118,10 @@ class Cohort(BaseModel):
 
     @property
     def student_count(self) -> int:
+        if "_student_count" in self.__dict__:
+            return int(self.__dict__["_student_count"])
+        if "students" in getattr(self, "_prefetched_objects_cache", {}):
+            return len(self._prefetched_objects_cache["students"])
         return self.students.count()
 
     @property
@@ -131,10 +135,14 @@ class Cohort(BaseModel):
 
     @property
     def effective_occupied_seats(self) -> int:
-        return self.students.count() + self.active_reservation_count
+        return self.student_count + self.active_reservation_count
 
     @property
     def tutor_count(self) -> int:
+        if "_tutor_count" in self.__dict__:
+            return int(self.__dict__["_tutor_count"])
+        if "assigned_tutors" in getattr(self, "_prefetched_objects_cache", {}):
+            return len(self._prefetched_objects_cache["assigned_tutors"])
         return self.assigned_tutors.count()
 
     def evaluate_status(self, save: bool = True) -> str:

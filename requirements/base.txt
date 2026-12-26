@@ -21,9 +21,10 @@ pyotp==2.9.0
 cryptography==43.0.1
 argon2-cffi==23.1.0
 
-# --- Async Task Queue (Celery) ---
+# --- Async Task Queue & Caching (Celery / Redis) ---
 celery==5.4.0
 redis==5.1.0
+django-redis==5.4.0
 django-celery-beat==2.7.0
 django-celery-results==2.5.1
 

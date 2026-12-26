@@ -29,18 +29,28 @@ class InitiateTuitionPaymentView(SuccessResponseMixin, APIView):
     Initiates a real MTN MoMo RequestToPay for STUDENT_TUITION upgrade/activation.
     """
     permission_classes = [permissions.IsAuthenticated]
+    throttle_scope = "payment"
 
     def post(self, request):
         user = request.user
         if user.status != AccountStatus.ACTIVE or not user.is_active:
             return self.error_response(
+                code="account_inactive",
                 message="Account must be verified and active before initiating tuition payment.",
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
+
+        if not getattr(user, "privacy_policy_accepted", False):
+            return self.error_response(
+                code="privacy_policy_required",
+                message="Please accept the Privacy Policy before initiating tuition payment.",
                 status_code=status.HTTP_403_FORBIDDEN,
             )
 
         payer_phone = (request.data.get("phone_number") or user.phone_number or "").strip()
         if not payer_phone:
             return self.error_response(
+                code="invalid_phone",
                 message="A valid Mobile Money phone number is required.",
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
@@ -48,6 +58,7 @@ class InitiateTuitionPaymentView(SuccessResponseMixin, APIView):
         config = TuitionConfig.get_active()
         if not config.momo_enabled:
             return self.error_response(
+                code="momo_disabled",
                 message="MTN Mobile Money tuition payments are currently disabled. Please use Bank Transfer or Sponsored enrollment.",
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
@@ -71,6 +82,7 @@ class InitiateTuitionPaymentView(SuccessResponseMixin, APIView):
             )
         except MTNMomoException as exc:
             return self.error_response(
+                code="momo_initiation_failed",
                 message=str(exc) or "Could not initiate Mobile Money payment.",
                 status_code=status.HTTP_502_BAD_GATEWAY,
             )
@@ -99,9 +111,10 @@ class CheckTuitionPaymentStatusView(SuccessResponseMixin, APIView):
             result = PaymentService.check_tuition_payment_status(reference_id, request.user)
             return self.success_response(data=result)
         except ValueError as exc:
-            return self.error_response(message=str(exc), status_code=status.HTTP_404_NOT_FOUND)
+            return self.error_response(code="not_found", message=str(exc), status_code=status.HTTP_404_NOT_FOUND)
         except MTNMomoException as exc:
             return self.error_response(
+                code="momo_status_failed",
                 message=str(exc) or "Could not verify Mobile Money payment status.",
                 status_code=status.HTTP_502_BAD_GATEWAY,
             )
@@ -122,11 +135,12 @@ class TuitionConfigView(SuccessResponseMixin, APIView):
         user = request.user
         if not (user.is_superuser or getattr(user, "role", None) == UserRole.SYSTEM_ADMIN):
             return self.error_response(
+                code="forbidden",
                 message="Only System Administrators can update student tuition settings.",
                 status_code=status.HTTP_403_FORBIDDEN,
             )
 
-        config = TuitionConfig.get_active()
+        config = TuitionConfig.get_or_create_active()
         data = request.data
 
         if "tuition_fee_rwf" in data:
@@ -137,6 +151,7 @@ class TuitionConfigView(SuccessResponseMixin, APIView):
                 config.tuition_fee_rwf = fee
             except (TypeError, ValueError):
                 return self.error_response(
+                    code="invalid_fee",
                     message="Tuition fee must be a valid amount in RWF (at least 100 RWF).",
                     status_code=status.HTTP_400_BAD_REQUEST,
                 )
@@ -149,6 +164,7 @@ class TuitionConfigView(SuccessResponseMixin, APIView):
                 config.seat_hold_hours = hours
             except (TypeError, ValueError):
                 return self.error_response(
+                    code="invalid_hold_hours",
                     message="Seat hold duration must be between 1 and 720 hours.",
                     status_code=status.HTTP_400_BAD_REQUEST,
                 )
@@ -159,6 +175,7 @@ class TuitionConfigView(SuccessResponseMixin, APIView):
 
         if not (config.momo_enabled or config.bank_transfer_enabled or config.sponsored_enabled):
             return self.error_response(
+                code="no_payment_method",
                 message="At least one payment method must remain enabled.",
                 status_code=status.HTTP_400_BAD_REQUEST,
             )

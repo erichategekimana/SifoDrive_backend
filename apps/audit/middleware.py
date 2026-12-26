@@ -60,12 +60,22 @@ SENSITIVE_PATH_RULES: list[tuple[str, set[str], str]] = [
     ("/api/v1/lms/lessons/",        {"POST", "PATCH", "DELETE"}, AuditAction.CONTENT_PUBLISHED),
     ("/api/v1/lms/questions/",      {"POST", "PATCH", "DELETE"}, AuditAction.QUESTION_CREATED),
 
+    # Consent & Data Subject Rights (Rwanda Law No. 058/2021)
+    ("/api/v1/auth/consent/",       {"POST"},               AuditAction.CONSENT_PRIVACY),
+    ("/api/v1/auth/me/export/",     {"GET"},                AuditAction.NID_ACCESS),
+    ("/api/v1/auth/me/delete/",     {"POST"},               AuditAction.USER_UPDATED),
+
     # Live Tutoring & Timetable sessions
     ("/api/v1/live-classes/",       {"POST", "PATCH", "DELETE"}, AuditAction.SYSTEM_CONFIG),
 ]
 
 # HTTP status codes that are considered audit-worthy (skip redirects, assets)
 LOGGABLE_STATUSES = {200, 201, 204, 400, 403, 404}
+
+
+# High-frequency exam telemetry paths are already logged via explicit ProctoringEvent
+# / ExamSession records and must not write redundant synchronous EXAM_STARTED audit rows.
+_SKIP_AUTO_AUDIT_SUFFIXES = ("/proctor-event/", "/answer/")
 
 
 class AuditLogMiddleware:
@@ -97,48 +107,67 @@ class AuditLogMiddleware:
     def _auto_log(self, request, response) -> None:
         """
         Create an AuditLog entry for sensitive API paths if:
-          - The request path matches a rule
-          - The HTTP method matches
-          - The user is authenticated
           - The response status is in LOGGABLE_STATUSES
+          - The request path & HTTP method match a rule (checked BEFORE evaluating
+            lazy request.user so non-sensitive requests never trigger session/DB loads)
+          - The user is authenticated
         """
         if response.status_code not in LOGGABLE_STATUSES:
-            return
-
-        if not getattr(request, "user", None) or not request.user.is_authenticated:
             return
 
         path = request.path
         method = request.method
 
+        matched_action = None
         for path_prefix, methods, action in SENSITIVE_PATH_RULES:
             if path.startswith(path_prefix) and method in methods:
+                if path_prefix == "/api/v1/exams/" and path.endswith(_SKIP_AUTO_AUDIT_SUFFIXES):
+                    return
+                matched_action = action
+                break
+
+        if matched_action is None:
+            return
+
+        user = getattr(request, "user", None)
+        if not user or not user.is_authenticated:
+            # DRF JWTAuthentication runs inside APIView rather than Django middleware,
+            # so resolve Bearer JWT here only when the path already matched SENSITIVE_PATH_RULES.
+            auth_header = request.META.get("HTTP_AUTHORIZATION", "")
+            if auth_header.startswith("Bearer "):
                 try:
-                    AuditLog.objects.create_log(
-                        action=action,
-                        performed_by=request.user,
-                        request=request,
-                        context={
-                            "auto_logged": True,
-                            "response_status": response.status_code,
-                        },
-                    )
-                except Exception as exc:
-                    # Audit log failure must NEVER crash the application
-                    logger.error(
-                        "Auto-audit log failed | path=%s action=%s error=%s",
-                        path,
-                        action,
-                        exc,
-                        exc_info=True,
-                    )
-                break  # First matching rule wins
+                    from rest_framework_simplejwt.authentication import JWTAuthentication
+                    auth_result = JWTAuthentication().authenticate(request)
+                    if auth_result:
+                        user = auth_result[0]
+                except Exception:
+                    user = None
+        if not user or not getattr(user, "is_authenticated", False):
+            return
+
+        try:
+            AuditLog.objects.create_log(
+                action=matched_action,
+                performed_by=user,
+                request=request,
+                context={
+                    "auto_logged": True,
+                    "response_status": response.status_code,
+                },
+            )
+        except Exception as exc:
+            # Audit log failure must NEVER crash the application
+            logger.error(
+                "Auto-audit log failed | path=%s action=%s error=%s",
+                path,
+                matched_action,
+                exc,
+                exc_info=True,
+            )
 
     # -------------------------------------------------------------------------
 
     @staticmethod
     def get_client_ip(request) -> str | None:
-        forwarded = request.META.get("HTTP_X_FORWARDED_FOR")
-        if forwarded:
-            return forwarded.split(",")[0].strip()
-        return request.META.get("REMOTE_ADDR") or None
+        from apps.core.utils import get_client_ip
+        return get_client_ip(request) or None

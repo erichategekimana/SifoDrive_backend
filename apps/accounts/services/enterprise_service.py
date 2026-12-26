@@ -103,14 +103,17 @@ class EnterpriseService:
         skipped_count = 0
         errors = []
 
-        for item in students_data:
-            phone = item.get("phone_number", "").strip()
+        from apps.core.utils import normalize_phone_number
+
+        for item in students_data[:100]:
+            raw_phone = item.get("phone_number", "").strip()
+            phone = normalize_phone_number(raw_phone)
             first_name = item.get("first_name", "").strip()
             last_name = item.get("last_name", "").strip()
 
             if not phone or not first_name or not last_name:
                 skipped_count += 1
-                errors.append(f"Missing required fields for student: {phone or 'Unknown'}")
+                errors.append(f"Invalid or missing fields for student: {raw_phone or 'Unknown'}")
                 continue
 
             if User.objects.filter(phone_number=phone).exists():
@@ -119,6 +122,7 @@ class EnterpriseService:
                 continue
 
             try:
+                # Never fabricate Terms/Privacy consent on behalf of students (Law No. 058/2021)
                 new_student = User.objects.create_user(
                     phone_number=phone,
                     first_name=first_name,
@@ -127,15 +131,19 @@ class EnterpriseService:
                     status=AccountStatus.ACTIVE,
                     school_name=profile.school_name,
                 )
-                new_student.terms_of_service_accepted = True
-                new_student.privacy_policy_accepted = True
-                new_student.save(update_fields=["terms_of_service_accepted", "privacy_policy_accepted"])
 
                 license_cat = item.get("license_category", "B")
                 StudentProfile.objects.create(
                     user=new_student,
                     license_category=license_cat,
                 )
+                try:
+                    from apps.live_classes.services import CohortService
+                    from apps.payments.models import TuitionConfig
+                    hold_hours = TuitionConfig.get_active().seat_hold_hours
+                    CohortService.reserve_seat_in_default_open_cohort(new_student, hold_hours=hold_hours)
+                except Exception:
+                    pass
                 created_count += 1
             except Exception as e:
                 skipped_count += 1

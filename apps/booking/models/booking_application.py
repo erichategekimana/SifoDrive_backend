@@ -204,6 +204,9 @@ class BookingApplication(BaseModel):
             models.Index(fields=["applicant", "state", "-submitted_at"], name="bk_app_state_idx"),
             models.Index(fields=["license_category", "state"], name="bk_cat_state_idx"),
             models.Index(fields=["preferred_district", "state"], name="bk_dist_state_idx"),
+            models.Index(fields=["-submitted_at"], name="bk_submitted_at_idx"),
+            models.Index(fields=["assigned_agent", "state"], name="bk_agent_state_idx"),
+            models.Index(fields=["state", "-submitted_at"], name="bk_state_sub_idx"),
         ]
 
     @property
@@ -275,9 +278,12 @@ class BookingApplication(BaseModel):
 
     @classmethod
     def compute_nid_hash(cls, nid: str) -> str:
-        """Compute blind HMAC-SHA256 for National ID matching without decryption."""
-        secret = getattr(settings, "PII_ENCRYPTION_KEY", "sifo-default-secret").encode()
-        return hmac.new(secret, nid.strip().encode(), hashlib.sha256).hexdigest()
+        """Compute domain-separated blind HMAC-SHA256 for National ID matching without decryption."""
+        raw_secret = getattr(settings, "PII_ENCRYPTION_KEY", "") or getattr(settings, "SECRET_KEY", "")
+        if not raw_secret:
+            raise ValueError("PII_ENCRYPTION_KEY or SECRET_KEY must be configured for NID hashing.")
+        key = hashlib.sha256(f"sifo-nid-blind-index:{raw_secret}".encode("utf-8")).digest()
+        return hmac.new(key, nid.strip().encode("utf-8"), hashlib.sha256).hexdigest()
 
     def set_national_id(self, nid: str) -> None:
         """Encrypt and set National ID along with blind index."""

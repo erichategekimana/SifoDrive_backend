@@ -14,6 +14,47 @@ from .content_serializers import LessonListSerializer
 # Module
 # ===========================================================================
 
+def _is_module_locked_for_context(context, obj) -> bool:
+    """
+    Determine whether a module is locked for the requesting student, caching
+    cohort IDs and unlocked module IDs in serializer context (1 query per request
+    instead of 2 queries per module).
+    """
+    request = context.get("request") if context else None
+    user = getattr(request, "user", None)
+    if not user or not user.is_authenticated:
+        return False
+    from apps.accounts.constants import UserRole
+    if user.role != UserRole.STUDENT:
+        return False
+
+    unlocked_ids = context.get("_unlocked_module_ids")
+    if unlocked_ids is not None:
+        return obj.id not in unlocked_ids
+
+    cohort_ids = context.get("_student_cohort_ids")
+    if cohort_ids is None:
+        cohort_ids = list(user.enrolled_cohorts.filter(is_active=True).values_list("id", flat=True))
+        if not cohort_ids:
+            cohort_ids = list(user.enrolled_cohorts.all().values_list("id", flat=True))
+        context["_student_cohort_ids"] = cohort_ids
+
+    if not cohort_ids:
+        return True
+
+    from apps.lms.models import CohortModuleRelease
+    unlocked_ids = set(
+        CohortModuleRelease.objects.filter(
+            cohort_id__in=cohort_ids,
+            module__course_id=obj.course_id,
+            is_published=True,
+            is_locked=False,
+        ).values_list("module_id", flat=True)
+    )
+    context["_unlocked_module_ids"] = unlocked_ids
+    return obj.id not in unlocked_ids
+
+
 class ModuleListSerializer(serializers.ModelSerializer):
     """Compact module info for course detail page."""
 
@@ -30,25 +71,7 @@ class ModuleListSerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "lesson_count", "is_locked"]
 
     def get_is_locked(self, obj):
-        request = self.context.get("request")
-        user = getattr(request, "user", None)
-        if not user or not user.is_authenticated:
-            return False
-        from apps.accounts.constants import UserRole
-        if user.role == UserRole.STUDENT:
-            from apps.lms.models import CohortModuleRelease
-            cohort_ids = list(user.enrolled_cohorts.filter(is_active=True).values_list("id", flat=True))
-            if not cohort_ids:
-                cohort_ids = list(user.enrolled_cohorts.all().values_list("id", flat=True))
-            if not cohort_ids:
-                return True
-            return not CohortModuleRelease.objects.filter(
-                cohort_id__in=cohort_ids,
-                module=obj,
-                is_published=True,
-                is_locked=False,
-            ).exists()
-        return False
+        return _is_module_locked_for_context(self.context, obj)
 
 
 class ModuleDetailSerializer(serializers.ModelSerializer):
@@ -69,31 +92,26 @@ class ModuleDetailSerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "published_at", "lesson_count", "is_locked", "created_at", "updated_at"]
 
     def get_is_locked(self, obj):
-        request = self.context.get("request")
-        user = getattr(request, "user", None)
-        if not user or not user.is_authenticated:
-            return False
-        from apps.accounts.constants import UserRole
-        if user.role == UserRole.STUDENT:
-            from apps.lms.models import CohortModuleRelease
-            cohort_ids = list(user.enrolled_cohorts.filter(is_active=True).values_list("id", flat=True))
-            if not cohort_ids:
-                cohort_ids = list(user.enrolled_cohorts.all().values_list("id", flat=True))
-            if not cohort_ids:
-                return True
-            return not CohortModuleRelease.objects.filter(
-                cohort_id__in=cohort_ids,
-                module=obj,
-                is_published=True,
-                is_locked=False,
-            ).exists()
-        return False
+        return _is_module_locked_for_context(self.context, obj)
 
     def get_lessons(self, obj):
+        lessons_by_module = self.context.get("_lessons_by_module")
+        if lessons_by_module is not None:
+            visible_lessons = lessons_by_module.get(obj.id, [])
+            return LessonListSerializer(visible_lessons, many=True, context=self.context).data
+
+        from django.db.models import Count, Q
         request = self.context.get("request")
         user = getattr(request, "user", None)
         from apps.lms.services import ContentGateService
-        visible_lessons = ContentGateService.get_visible_lessons(obj, user)
+        visible_lessons = (
+            ContentGateService.get_visible_lessons(obj, user)
+            .annotate(
+                _question_count=Count("lesson_questions", filter=Q(lesson_questions__question__is_active=True), distinct=True),
+                _content_count=Count("contents", distinct=True),
+            )
+            .prefetch_related("contents")
+        )
         return LessonListSerializer(visible_lessons, many=True, context=self.context).data
 
 
@@ -172,11 +190,49 @@ class CourseDetailSerializer(serializers.ModelSerializer):
         return _get_course_progress_pct(self.context, obj)
 
     def get_modules(self, obj):
+        from collections import defaultdict
+        from django.db.models import Count, Prefetch, Q
+        from apps.accounts.constants import UserRole
+        from apps.lms.models import Lesson, LessonContent
+        from apps.lms.services import ContentGateService
+
         request = self.context.get("request")
         user = getattr(request, "user", None)
-        from apps.lms.services import ContentGateService
-        visible_modules = ContentGateService.get_visible_modules(obj, user)
-        return ModuleDetailSerializer(visible_modules, many=True, context=self.context).data
+        visible_modules = list(
+            ContentGateService.get_visible_modules(obj, user)
+            .annotate(_lesson_count=Count("lessons", filter=Q(lessons__is_deleted=False), distinct=True))
+        )
+        if not visible_modules:
+            return []
+
+        module_ids = [m.id for m in visible_modules]
+        ctx = dict(self.context)
+        if user and user.is_authenticated and user.role == UserRole.STUDENT:
+            # get_visible_modules already restricted students strictly to unlocked cohort modules
+            ctx["_unlocked_module_ids"] = set(module_ids)
+
+        lessons_qs = (
+            Lesson.objects.filter(module_id__in=module_ids, is_deleted=False)
+            .annotate(
+                _question_count=Count("lesson_questions", filter=Q(lesson_questions__question__is_active=True), distinct=True),
+                _content_count=Count("contents", distinct=True),
+            )
+            .prefetch_related(
+                Prefetch("contents", queryset=LessonContent.objects.only("id", "lesson_id", "content_type"))
+            )
+            .order_by("sort_order", "-created_at")
+        )
+        if not user or not user.is_authenticated:
+            lessons_qs = lessons_qs.filter(is_free_preview=True)
+        elif user.role == UserRole.GUEST:
+            lessons_qs = lessons_qs.filter(is_student_only=False)
+
+        lessons_by_module = defaultdict(list)
+        for lesson in lessons_qs:
+            lessons_by_module[lesson.module_id].append(lesson)
+        ctx["_lessons_by_module"] = lessons_by_module
+
+        return ModuleDetailSerializer(visible_modules, many=True, context=ctx).data
 
 
 class CourseWriteSerializer(serializers.ModelSerializer):
@@ -278,7 +334,11 @@ class CurriculumWriteSerializer(serializers.ModelSerializer):
 
 
 def _get_course_progress_pct(context, obj) -> float:
-    """Return completion percentage for an authenticated student on `obj`."""
+    """
+    Return completion percentage for an authenticated student on `obj`.
+    Batch-computes all course progress percentages once per serializer context
+    in 2 grouped queries instead of 2 queries per course.
+    """
     request = context.get("request") if context else None
     user = getattr(request, "user", None)
     if not user or not user.is_authenticated:
@@ -286,5 +346,38 @@ def _get_course_progress_pct(context, obj) -> float:
     from apps.accounts.constants import UserRole
     if getattr(user, "role", None) != UserRole.STUDENT:
         return 0.0
-    from apps.lms.services import ProgressService
-    return round(ProgressService.get_overall_completion(user, course=obj) * 100, 1)
+
+    progress_map = context.get("_course_progress_map")
+    if progress_map is None:
+        from django.db.models import Count
+        from apps.lms.models import Lesson, StudentProgress
+
+        totals = dict(
+            Lesson.objects.filter(
+                is_deleted=False,
+                module__is_deleted=False,
+                module__is_published=True,
+                module__course__is_published=True,
+            )
+            .values_list("module__course_id")
+            .annotate(cnt=Count("id"))
+        )
+        completed = dict(
+            StudentProgress.objects.filter(
+                student=user,
+                is_completed=True,
+                lesson__is_deleted=False,
+                lesson__module__is_deleted=False,
+                lesson__module__is_published=True,
+                lesson__module__course__is_published=True,
+            )
+            .values_list("lesson__module__course_id")
+            .annotate(cnt=Count("id"))
+        )
+        progress_map = {
+            cid: round((completed.get(cid, 0) / total) * 100, 1) if total else 0.0
+            for cid, total in totals.items()
+        }
+        context["_course_progress_map"] = progress_map
+
+    return progress_map.get(obj.id, 0.0)

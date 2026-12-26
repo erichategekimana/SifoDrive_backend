@@ -152,6 +152,7 @@ class Notification(BaseModel):
         ordering = ["-created_at"]
         indexes = [
             models.Index(fields=["recipient", "is_read", "-created_at"], name="notif_recipient_read_idx"),
+            models.Index(fields=["recipient", "channel", "-created_at"], name="notif_recip_chan_crt_idx"),
             models.Index(fields=["notification_type", "-created_at"], name="notif_type_created_idx"),
         ]
 

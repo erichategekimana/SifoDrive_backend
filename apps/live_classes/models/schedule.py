@@ -76,11 +76,21 @@ class LiveClassSchedule(BaseModel):
 
     @property
     def next_upcoming_session(self):
-        return self.sessions.filter(
+        if "_cached_next_upcoming_session" in self.__dict__:
+            return self.__dict__["_cached_next_upcoming_session"]
+        if "_upcoming_sessions" in self.__dict__:
+            nxt = self._upcoming_sessions[0] if self._upcoming_sessions else None
+            self.__dict__["_cached_next_upcoming_session"] = nxt
+            return nxt
+        nxt = self.sessions.filter(
             scheduled_date__gte=date.today(),
             status__in=["SCHEDULED", "IN_PROGRESS"],
         ).order_by("scheduled_date", "start_time").first()
+        self.__dict__["_cached_next_upcoming_session"] = nxt
+        return nxt
 
     @property
     def total_sessions_count(self) -> int:
+        if "_total_sessions_count" in self.__dict__:
+            return int(self.__dict__["_total_sessions_count"])
         return self.sessions.count()

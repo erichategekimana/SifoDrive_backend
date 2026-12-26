@@ -4,6 +4,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.db import transaction
 from django.utils import timezone
 
 from apps.core.exceptions import (
@@ -123,7 +124,7 @@ class AuthService:
         raw_otp = generate_numeric_otp(cls.OTP_LENGTH)
         otp_instance = OTPVerification.objects.create(
             phone_number=phone_number,
-            otp_hash=OTPVerification.hash_otp(raw_otp),
+            otp_hash=OTPVerification.hash_otp(raw_otp, phone_number=phone_number, purpose=purpose),
             purpose=purpose,
             expires_at=timezone.now() + timedelta(minutes=settings.OTP_EXPIRY_MINUTES),
         )
@@ -151,32 +152,41 @@ class AuthService:
                 OTPRateLimitException, UserNotFoundException,
                 AccountSuspendedException.
         """
-        try:
-            otp = OTPVerification.objects.filter(
-                phone_number=phone_number,
-                purpose=purpose,
-                is_used=False,
-            ).latest("created_at")
-        except OTPVerification.DoesNotExist:
-            raise OTPInvalidException(
-                "No active OTP found for this phone number and purpose."
+        with transaction.atomic():
+            try:
+                otp = (
+                    OTPVerification.objects.select_for_update()
+                    .filter(
+                        phone_number=phone_number,
+                        purpose=purpose,
+                        is_used=False,
+                    )
+                    .latest("created_at")
+                )
+            except OTPVerification.DoesNotExist:
+                raise OTPInvalidException(
+                    "No active OTP found for this phone number and purpose."
+                )
+
+            if otp.attempt_count >= cls.MAX_ATTEMPTS:
+                raise OTPRateLimitException()
+
+            if otp.is_expired:
+                raise OTPExpiredException()
+
+            submitted_hash = OTPVerification.hash_otp(raw_otp, phone_number=phone_number, purpose=purpose)
+            legacy_hash = OTPVerification.legacy_hash_otp(raw_otp)
+            matched = _hmac.compare_digest(submitted_hash, otp.otp_hash) or _hmac.compare_digest(
+                legacy_hash, otp.otp_hash
             )
+            if not matched:
+                otp.increment_attempts()
+                remaining = max(0, cls.MAX_ATTEMPTS - otp.attempt_count)
+                raise OTPInvalidException(
+                    f"Incorrect code. {remaining} attempt(s) remaining."
+                )
 
-        if otp.attempt_count >= cls.MAX_ATTEMPTS:
-            raise OTPRateLimitException()
-
-        if otp.is_expired:
-            raise OTPExpiredException()
-
-        submitted_hash = OTPVerification.hash_otp(raw_otp)
-        if not _hmac.compare_digest(submitted_hash, otp.otp_hash):
-            otp.increment_attempts()
-            remaining = cls.MAX_ATTEMPTS - otp.attempt_count
-            raise OTPInvalidException(
-                f"Incorrect code. {remaining} attempt(s) remaining."
-            )
-
-        otp.mark_used()
+            otp.mark_used()
 
         try:
             user = User.objects.get(phone_number=phone_number)

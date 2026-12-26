@@ -11,10 +11,20 @@ from .admin_views import (
     AdminSMSLogDetailView,
     AdminTemplateListCreateView,
     AdminTemplateDetailView,
+    AdminTemplateSeedDefaultsView,
     AdminBroadcastView,
     AdminTestSMSView,
     AdminGatewayStatusView,
     AdminSMSRetryView,
+    AdminSMSApiClientListCreateView,
+    AdminSMSApiClientDetailView,
+    AdminSMSApiClientRotateKeyView,
+)
+from .external_views import (
+    ExternalSMSSendView,
+    ExternalSMSTemplateSendView,
+    ExternalSMSStatusDetailView,
+    ExternalSMSLogListView,
 )
 
 __all__ = [
@@ -30,8 +40,17 @@ __all__ = [
     "AdminSMSLogDetailView",
     "AdminTemplateListCreateView",
     "AdminTemplateDetailView",
+    "AdminTemplateSeedDefaultsView",
     "AdminBroadcastView",
     "AdminTestSMSView",
     "AdminGatewayStatusView",
     "AdminSMSRetryView",
+    "AdminSMSApiClientListCreateView",
+    "AdminSMSApiClientDetailView",
+    "AdminSMSApiClientRotateKeyView",
+    # External Sister-App Gateway API
+    "ExternalSMSSendView",
+    "ExternalSMSTemplateSendView",
+    "ExternalSMSStatusDetailView",
+    "ExternalSMSLogListView",
 ]

@@ -95,6 +95,7 @@ class PublicCertificateVerifyView(SuccessResponseMixin, APIView):
     Allows anyone to verify legitimacy without authentication.
     """
     permission_classes = [AllowAny]
+    throttle_scope = "public_form"
 
     def get(self, request, hash_or_code, *args, **kwargs):
         cert = Certificate.objects.select_related("exam_session").filter(

@@ -1,5 +1,7 @@
 import logging
 from django.contrib.auth import get_user_model
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 from rest_framework import serializers
@@ -64,6 +66,13 @@ class BaseRegistrationSerializer(serializers.ModelSerializer):
                 _("An account with this phone number already exists.")
             )
         return normalized
+
+    def validate_password(self, value: str) -> str:
+        try:
+            validate_password(value)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(list(exc.messages))
+        return value
 
     def validate_email(self, value: str) -> str:
         if value and User.objects.filter(email__iexact=value).exists():
