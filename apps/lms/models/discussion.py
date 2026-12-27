@@ -50,6 +50,9 @@ class DiscussionTopic(BaseModel):
         verbose_name = _("Discussion Topic")
         verbose_name_plural = _("Discussion Topics")
         ordering = ["-is_pinned", "-created_at"]
+        indexes = [
+            models.Index(fields=["course", "-is_pinned", "-created_at"], name="lms_disc_crs_pin_cr_idx"),
+        ]
 
     def __str__(self) -> str:
         return f"{self.title} ({self.course.title})"
@@ -93,6 +96,9 @@ class DiscussionReply(BaseModel):
         verbose_name = _("Discussion Reply")
         verbose_name_plural = _("Discussion Replies")
         ordering = ["created_at"]
+        indexes = [
+            models.Index(fields=["topic", "created_at"], name="lms_discrep_topic_cr_idx"),
+        ]
 
     def __str__(self) -> str:
         return f"Reply by {self.author} on {self.topic.title}"

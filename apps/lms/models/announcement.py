@@ -74,6 +74,11 @@ class Announcement(BaseModel):
         verbose_name = _("Announcement")
         verbose_name_plural = _("Announcements")
         ordering = ["-is_pinned", "-created_at"]
+        indexes = [
+            models.Index(fields=["target_type", "-created_at"], name="lms_ann_target_created_idx"),
+            models.Index(fields=["cohort", "-created_at"], name="lms_ann_cohort_created_idx"),
+            models.Index(fields=["course", "-is_pinned", "-created_at"], name="lms_ann_crs_pin_created_idx"),
+        ]
 
     def __str__(self) -> str:
         return f"{self.title} ({self.get_target_type_display()})"

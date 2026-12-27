@@ -16,6 +16,7 @@ GET /api/v1/auth/admin/analytics/
 import logging
 import time
 
+from django.core.cache import cache
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -77,6 +78,21 @@ class AdminPlatformAnalyticsView(SuccessResponseMixin, APIView):
         else:
             selected_sections = allowed_sections
 
+        cache_key = (
+            f"analytics:{int(is_sys_admin)}:{window.timeframe}:{window.year}:"
+            f"{start_param or ''}:{end_param or ''}:{','.join(selected_sections)}"
+        )
+        force_fresh = str(request.query_params.get("fresh", "")).lower() in ("1", "true")
+        if not force_fresh:
+            cached = cache.get(cache_key)
+            if cached is not None:
+                response = self.success_response(
+                    data=cached,
+                    message=f"Analytics for {window.label} retrieved.",
+                )
+                response["Cache-Control"] = "no-store"
+                return response
+
         payload: dict = {}
         errors: dict = {}
 
@@ -98,6 +114,9 @@ class AdminPlatformAnalyticsView(SuccessResponseMixin, APIView):
             "query_time_ms": round((time.perf_counter() - t0) * 1000, 2),
         }
 
+        if not errors:
+            cache.set(cache_key, payload, timeout=60)
+
         response = self.success_response(
             data=payload,
             message=f"Analytics for {window.label} retrieved.",
@@ -114,7 +133,7 @@ class PublicAnalyticsTrackView(SuccessResponseMixin, APIView):
 
     permission_classes = [AllowAny]
     authentication_classes = []
-    throttle_scope = "public_form"
+    throttle_scope = "analytics_track"
 
     ALLOWED_EVENT_TYPES = {"PAGE_VIEW", "TAB_CLICK", "CTA_CLICK"}
     ALLOWED_DEVICES = {"mobile", "tablet", "desktop"}

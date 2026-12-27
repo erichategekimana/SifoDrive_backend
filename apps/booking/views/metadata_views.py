@@ -1,3 +1,4 @@
+from django.core.cache import cache
 from rest_framework import generics
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.views import APIView
@@ -25,31 +26,35 @@ class CategoryPricingListView(SuccessResponseMixin, APIView):
     permission_classes = [AllowAny]
 
     def get(self, request, *args, **kwargs):
-        # Fetch configured prices
-        prices = CategoryPrice.objects.filter(is_active=True).order_by("category")
-        serializer = CategoryPriceSerializer(prices, many=True)
+        cache_key = "booking:category_pricing_schedule:v1"
+        payload = cache.get(cache_key)
+        if payload is None:
+            prices = list(CategoryPrice.objects.filter(is_active=True).order_by("category"))
+            serializer = CategoryPriceSerializer(prices, many=True)
+            price_map = {p.category: p.price_rwf for p in prices}
 
-        # Build fallback list for any category not explicitly in database
-        configured_cats = {p.category for p in prices}
-        all_categories = []
-        for cat_choice in LicenseCategory.choices:
-            cat_val, cat_label = cat_choice
-            price_val = CategoryPrice.get_price_for_category(cat_val)
-            all_categories.append({
-                "category": cat_val,
-                "label": cat_label,
-                "price_rwf": price_val,
-                "currency": "RWF",
-                "is_custom_configured": cat_val in configured_cats,
-            })
+            all_categories = []
+            for cat_val, cat_label in LicenseCategory.choices:
+                all_categories.append({
+                    "category": cat_val,
+                    "label": cat_label,
+                    "price_rwf": price_map.get(cat_val, CategoryPrice.DEFAULT_FEE_RWF),
+                    "currency": "RWF",
+                    "is_custom_configured": cat_val in price_map,
+                })
 
-        return self.success_response(
-            data={
+            payload = {
                 "pricing_schedule": all_categories,
                 "configured_records": serializer.data,
-            },
+            }
+            cache.set(cache_key, payload, timeout=300)
+
+        resp = self.success_response(
+            data=payload,
             message="Category pricing schedule fetched successfully.",
         )
+        resp["Cache-Control"] = "public, max-age=300"
+        return resp
 
 
 class DistrictsMetadataView(SuccessResponseMixin, APIView):
@@ -66,7 +71,7 @@ class DistrictsMetadataView(SuccessResponseMixin, APIView):
             {"code": code, "name": label} for code, label in KicukiroWorkingSite.choices
         ]
 
-        return self.success_response(
+        resp = self.success_response(
             data={
                 "districts": districts,
                 "kicukiro_working_sites": kicukiro_sites,
@@ -79,6 +84,8 @@ class DistrictsMetadataView(SuccessResponseMixin, APIView):
             },
             message="Districts and working sites metadata fetched successfully.",
         )
+        resp["Cache-Control"] = "public, max-age=86400"
+        return resp
 
 
 class PartnerTeacherDropdownListView(SuccessResponseMixin, generics.ListAPIView):

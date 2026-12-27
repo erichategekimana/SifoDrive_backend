@@ -66,7 +66,7 @@ RUN mkdir -p /app/staticfiles && python manage.py collectstatic --noinput --sett
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/traffic-law/categories/', timeout=3)" || exit 1
+    CMD python -c "import urllib.request; req = urllib.request.Request('http://127.0.0.1:8000/api/v1/traffic-law/categories/', headers={'X-Forwarded-Proto': 'https'}); urllib.request.urlopen(req, timeout=3)" || exit 1
 
 CMD ["gunicorn", "config.wsgi:application", \
      "--bind", "0.0.0.0:8000", \
@@ -75,6 +75,8 @@ CMD ["gunicorn", "config.wsgi:application", \
      "--threads", "2", \
      "--worker-tmp-dir", "/dev/shm", \
      "--timeout", "60", \
+     "--max-requests", "1000", \
+     "--max-requests-jitter", "100", \
      "--log-level", "info", \
      "--access-logfile", "-", \
      "--error-logfile", "-"]

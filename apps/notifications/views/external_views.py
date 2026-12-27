@@ -46,18 +46,24 @@ def _check_client_quotas(client: SMSApiClient):
     Enforce per-minute burst limit (cache) and 24h UTC daily quota (DB).
     Returns (error_code, error_message, http_status) or None when within limits.
     """
-    # 1. Per-minute rate limit
+    # 1. Per-minute rate limit (atomic counter)
     if client.rate_limit_per_minute:
         minute_bucket = timezone.now().strftime("%Y%m%d%H%M")
         rate_key = f"sms_api_rpm:{client.id}:{minute_bucket}"
-        count_this_min = cache.get(rate_key, 0)
-        if count_this_min >= client.rate_limit_per_minute:
+        if cache.add(rate_key, 1, timeout=75):
+            count_this_min = 1
+        else:
+            try:
+                count_this_min = cache.incr(rate_key)
+            except ValueError:
+                cache.set(rate_key, 1, timeout=75)
+                count_this_min = 1
+        if count_this_min > client.rate_limit_per_minute:
             return (
                 "RATE_LIMIT_EXCEEDED",
                 f"Rate limit exceeded ({client.rate_limit_per_minute} requests/minute).",
                 status.HTTP_429_TOO_MANY_REQUESTS,
             )
-        cache.set(rate_key, count_this_min + 1, timeout=75)
 
     # 2. Daily quota
     if client.daily_limit:

@@ -352,6 +352,9 @@ def _validate_identity_photo(raw_data: str):
     if not raw_data:
         return False, "Identity photo is required.", {}
     b64 = raw_data.split(",", 1)[1] if "," in raw_data else raw_data
+    # Reject oversized payloads (> ~3 MB decoded) before base64 decoding to protect worker RAM
+    if len(b64) > 4 * 1024 * 1024:
+        return False, "Image file is too large. Please capture a smaller photo.", {}
     try:
         decoded = base64.b64decode(b64, validate=True)
         with Image.open(BytesIO(decoded)) as img:
@@ -359,6 +362,10 @@ def _validate_identity_photo(raw_data: str):
             w, h = img.size
             if w < 320 or h < 240:
                 return False, "Image resolution is too low. Move closer to the camera.", {}
+            # Downscale large captures before edge detection to keep CPU latency low
+            if w > 640 or h > 480:
+                img.thumbnail((640, 480))
+                w, h = img.size
             gray = img.convert("L")
             stat = ImageStat.Stat(gray)
             mean_luma = stat.mean[0]

@@ -325,7 +325,12 @@ class AuditLog(models.Model):
 
     def _audit_hmac_key(self) -> bytes:
         secret = getattr(settings, "AUDIT_LOG_SIGNING_KEY", "") or getattr(settings, "SECRET_KEY", "")
-        return hashlib.sha256(f"sifo-audit-hmac:{secret}".encode("utf-8")).digest()
+        cached = getattr(self.__class__, "_cached_hmac_pair", None)
+        if cached is not None and cached[0] == secret:
+            return cached[1]
+        derived = hashlib.sha256(f"sifo-audit-hmac:{secret}".encode("utf-8")).digest()
+        self.__class__._cached_hmac_pair = (secret, derived)
+        return derived
 
     def compute_hash(self) -> str:
         """Compute keyed HMAC-SHA256 of this record's canonical content."""

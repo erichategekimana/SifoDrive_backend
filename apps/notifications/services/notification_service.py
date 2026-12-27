@@ -205,11 +205,18 @@ class NotificationService:
             logger.info("Automated SMS skipped (disabled by template) | type=%s lang=%s", notification_type, lang)
             return {"sent": False, "skipped": True, "reason": "disabled_by_template"}
 
-        # Per-phone + event hourly rate limit
+        # Per-phone + event hourly rate limit (atomic counter)
         if max_per_hour and max_per_hour > 0:
             rl_key = f"auto_sms_rl:{notification_type}:{normalized_phone}"
-            current_count = cache.get(rl_key, 0)
-            if current_count >= max_per_hour:
+            if cache.add(rl_key, 1, timeout=3600):
+                current_count = 1
+            else:
+                try:
+                    current_count = cache.incr(rl_key)
+                except ValueError:
+                    cache.set(rl_key, 1, timeout=3600)
+                    current_count = 1
+            if current_count > max_per_hour:
                 logger.warning(
                     "Automated SMS rate-limited | type=%s phone=…%s count=%s",
                     notification_type,
@@ -217,7 +224,6 @@ class NotificationService:
                     current_count,
                 )
                 return {"sent": False, "skipped": True, "reason": "rate_limited"}
-            cache.set(rl_key, current_count + 1, timeout=3600)
 
         title_en, body_en = TemplateService.render(
             notification_type=notification_type,

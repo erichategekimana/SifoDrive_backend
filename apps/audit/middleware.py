@@ -37,12 +37,10 @@ logger = logging.getLogger("apps.audit")
 # ---------------------------------------------------------------------------
 
 SENSITIVE_PATH_RULES: list[tuple[str, set[str], str]] = [
-    # Admin user-list: every GET exposes a user directory
-    ("/api/v1/auth/users/",          {"GET"},               AuditAction.NID_ACCESS),
-
-    # Booking data — reading NID / applicant details
-    ("/api/v1/booking/",            {"GET", "PATCH"},       AuditAction.BOOKING_ACCESSED),
-    ("/api/v1/irembo/",             {"GET", "PATCH"},       AuditAction.BOOKING_ACCESSED),
+    # Booking mutations (GET list reads are excluded to avoid flooding audit logs;
+    # explicit NID decryption accesses are logged directly by services).
+    ("/api/v1/booking/",            {"PATCH"},               AuditAction.BOOKING_ACCESSED),
+    ("/api/v1/irembo/",             {"PATCH"},               AuditAction.BOOKING_ACCESSED),
 
     # Exam proctoring snapshots or flagging actions
     ("/api/v1/exams/",              {"POST", "PATCH"},      AuditAction.EXAM_STARTED),

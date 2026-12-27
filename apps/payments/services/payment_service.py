@@ -44,17 +44,7 @@ class PaymentService:
         ref_id = reference_id or str(uuid.uuid4())
         client = MTNMomoClient()
 
-        # Send RequestToPay to MTN MoMo
-        result = client.request_to_pay(
-            reference_id=ref_id,
-            amount=amount,
-            payer_phone=payer_phone,
-            external_id=external_id,
-            payer_message=payer_message,
-            payee_note=payee_note,
-        )
-
-        # Record to PostgreSQL Transaction model
+        # Persist Transaction in PostgreSQL BEFORE invoking external MTN API
         cls.record_pending_transaction(
             reference_id=ref_id,
             amount=amount,
@@ -66,7 +56,32 @@ class PaymentService:
             credits_added=credits_added,
             user=user,
             metadata=metadata,
+            initial_status="INITIATED",
         )
+
+        # Send RequestToPay to MTN MoMo
+        try:
+            result = client.request_to_pay(
+                reference_id=ref_id,
+                amount=amount,
+                payer_phone=payer_phone,
+                external_id=external_id,
+                payer_message=payer_message,
+                payee_note=payee_note,
+            )
+        except Exception as exc:
+            cls.record_failed_transaction(reference_id=ref_id, reason=str(exc))
+            raise
+
+        # Advance DB record to PENDING now that MTN accepted the request
+        try:
+            from apps.payments.models import Transaction
+            ref_uuid = uuid.UUID(ref_id) if isinstance(ref_id, str) else ref_id
+            Transaction.objects.filter(idempotency_key=ref_uuid, status="INITIATED").update(
+                status="PENDING", updated_at=timezone.now()
+            )
+        except Exception as exc:
+            logger.warning("Could not advance Transaction to PENDING in PostgreSQL: %s", exc)
 
         return result
 
@@ -83,6 +98,7 @@ class PaymentService:
         credits_added: int = 0,
         user: Optional[Any] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        initial_status: str = "PENDING",
     ):
         """Attempts to log the initiated transaction into PostgreSQL Transaction table."""
         try:
@@ -93,7 +109,7 @@ class PaymentService:
             clean_payer = PhoneNumberUtils.normalize(payer_phone) or payer_phone
             clean_recipient = PhoneNumberUtils.normalize(recipient_phone) or recipient_phone
 
-            meta = metadata or {}
+            meta = dict(metadata or {})
             meta["external_id"] = external_id
 
             ref_uuid = uuid.UUID(reference_id) if isinstance(reference_id, str) else reference_id
@@ -106,14 +122,15 @@ class PaymentService:
                 fee_type=fee_type,
                 amount=amount,
                 currency="RWF",
-                status="PENDING",
+                status=initial_status,
                 idempotency_key=ref_uuid,
                 package_key=package_key,
                 credits_added=credits_added,
                 metadata=meta,
             )
             logger.info(
-                "Recorded Transaction in PostgreSQL [PENDING]: ref=%s, phone=%s, amount=%s",
+                "Recorded Transaction in PostgreSQL [%s]: ref=%s, phone=%s, amount=%s",
+                initial_status,
                 reference_id,
                 PhoneNumberUtils.obfuscate(clean_payer),
                 amount,
@@ -128,12 +145,15 @@ class PaymentService:
         financial_transaction_id: Optional[str] = None,
         webhook_payload: Optional[Dict[str, Any]] = None,
     ):
-        """Updates PostgreSQL Transaction record to SUCCESSFUL with provider transaction ID."""
+        """Atomically updates PostgreSQL Transaction record to SUCCESSFUL (idempotent)."""
         try:
+            from django.db import transaction as db_tx
             from apps.payments.models import Transaction
             ref_uuid = uuid.UUID(reference_id) if isinstance(reference_id, str) else reference_id
-            tx = Transaction.objects.filter(idempotency_key=ref_uuid).first()
-            if tx:
+            with db_tx.atomic():
+                tx = Transaction.objects.select_for_update().filter(idempotency_key=ref_uuid).first()
+                if not tx or tx.status == "SUCCESSFUL":
+                    return
                 tx.status = "SUCCESSFUL"
                 if financial_transaction_id:
                     tx.provider_transaction_id = str(financial_transaction_id)
@@ -152,12 +172,15 @@ class PaymentService:
         reason: Optional[str] = None,
         webhook_payload: Optional[Dict[str, Any]] = None,
     ):
-        """Updates PostgreSQL Transaction record to FAILED."""
+        """Atomically updates PostgreSQL Transaction record to FAILED unless already SUCCESSFUL."""
         try:
+            from django.db import transaction as db_tx
             from apps.payments.models import Transaction
             ref_uuid = uuid.UUID(reference_id) if isinstance(reference_id, str) else reference_id
-            tx = Transaction.objects.filter(idempotency_key=ref_uuid).first()
-            if tx:
+            with db_tx.atomic():
+                tx = Transaction.objects.select_for_update().filter(idempotency_key=ref_uuid).first()
+                if not tx or tx.status in ("SUCCESSFUL", "FAILED"):
+                    return
                 tx.status = "FAILED"
                 tx.failed_reason = reason or "Payment failed or rejected"
                 if webhook_payload:

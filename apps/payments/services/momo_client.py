@@ -69,6 +69,16 @@ class MTNMomoClient:
         Tokens are typically valid for 3600 seconds.
         """
         now = time.time()
+        # Check shared cache (Redis in prod) first so all workers reuse the token
+        if not force_refresh:
+            try:
+                from django.core.cache import cache
+                cached = cache.get("mtn_momo_oauth_token")
+                if cached:
+                    self._cached_token = cached
+                    return cached
+            except Exception:
+                pass
         if not force_refresh and self._cached_token and now < self._token_expires_at:
             return self._cached_token
 
@@ -83,7 +93,7 @@ class MTNMomoClient:
         }
 
         try:
-            with httpx.Client(timeout=15.0) as client:
+            with httpx.Client(timeout=httpx.Timeout(connect=3.0, read=8.0, write=5.0, pool=3.0)) as client:
                 response = client.post(token_url, headers=headers, content=b"")
 
             if response.status_code != 200:
@@ -101,9 +111,14 @@ class MTNMomoClient:
             if not token:
                 raise MTNMomoException("No access_token returned by MTN MoMo token endpoint.")
 
+            ttl = max(60, expires_in - 60)
             self._cached_token = token
-            # Expire cache 60 seconds before actual expiry to avoid race conditions
-            self._token_expires_at = now + max(0, expires_in - 60)
+            self._token_expires_at = now + ttl
+            try:
+                from django.core.cache import cache
+                cache.set("mtn_momo_oauth_token", token, timeout=ttl)
+            except Exception:
+                pass
             logger.info("Successfully obtained new MTN MoMo access token (expires in %ds).", expires_in)
             return token
 
@@ -169,7 +184,7 @@ class MTNMomoClient:
         )
 
         try:
-            with httpx.Client(timeout=20.0) as client:
+            with httpx.Client(timeout=httpx.Timeout(connect=3.0, read=8.0, write=5.0, pool=3.0)) as client:
                 response = client.post(rtp_url, headers=headers, json=payload)
 
             # 202 Accepted indicates request was received by MTN and queued for push
@@ -213,7 +228,7 @@ class MTNMomoClient:
         }
 
         try:
-            with httpx.Client(timeout=15.0) as client:
+            with httpx.Client(timeout=httpx.Timeout(connect=3.0, read=8.0, write=5.0, pool=3.0)) as client:
                 response = client.get(status_url, headers=headers)
 
             if response.status_code != 200:

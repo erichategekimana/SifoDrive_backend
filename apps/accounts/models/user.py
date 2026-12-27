@@ -212,6 +212,7 @@ class User(AbstractBaseUser, PermissionsMixin, UUIDModel, TimeStampedModel):
         ordering = ["-created_at"]
         indexes = [
             models.Index(fields=["role", "status"]),
+            models.Index(fields=["role", "-created_at"], name="acc_user_role_created_idx"),
             models.Index(fields=["student_id"]),
         ]
 

@@ -206,52 +206,66 @@ class ExamEngineService:
             return []
 
     @classmethod
+    def _get_active_question_id_pools(cls) -> Dict[str, List[Any]]:
+        """Cache active QuizQuestion IDs grouped by domain so exam starts never scan the full table."""
+        from django.core.cache import cache
+
+        cache_key = "exams:active_question_id_pools:v1"
+        pools = cache.get(cache_key)
+        if pools is not None:
+            return pools
+
+        pools = {}
+        rows = (
+            QuizQuestion.objects.filter(is_active=True, is_deleted=False)
+            .values_list("domain", "id")
+        )
+        for domain_val, q_id in rows:
+            pools.setdefault(str(domain_val), []).append(q_id)
+        cache.set(cache_key, pools, timeout=300)
+        return pools
+
+    @classmethod
     def sample_20_questions(cls) -> List[Dict[str, Any]]:
         """
         Pulls exactly 20 random questions following the domain distribution:
         Priority: 4, Signage: 4, Speed: 4, Legal: 3, Safety: 3, Parking: 2.
         No duplicates within the same attempt.
         """
-        # Try database first
-        db_available = False
+        id_pools: Dict[str, List[Any]] = {}
         try:
-            if QuizQuestion.objects.filter(is_active=True, is_deleted=False).exists():
-                db_available = True
+            id_pools = cls._get_active_question_id_pools()
         except Exception:
-            db_available = False
+            id_pools = {}
 
-        if db_available:
-            selected_items = []
-            selected_ids = set()
+        if id_pools:
+            selected_ids: List[Any] = []
+            selected_set = set()
 
             for domain_str, count in cls.DOMAIN_DISTRIBUTION.items():
-                domain_val = getattr(QuizDomain, domain_str, domain_str)
-                pool = list(
-                    QuizQuestion.objects.filter(
-                        domain=domain_val,
-                        is_active=True,
-                        is_deleted=False,
-                    ).exclude(id__in=selected_ids)
-                )
-                sampled = random.sample(pool, min(len(pool), count))
-                for q in sampled:
-                    selected_ids.add(q.id)
-                    selected_items.append(cls._serialize_quiz_question(q))
+                domain_val = str(getattr(QuizDomain, domain_str, domain_str))
+                candidates = [qid for qid in id_pools.get(domain_val, []) if qid not in selected_set]
+                if candidates:
+                    sampled = random.sample(candidates, min(len(candidates), count))
+                    selected_ids.extend(sampled)
+                    selected_set.update(sampled)
 
-            if len(selected_items) < cls.TOTAL_QUESTIONS:
-                needed = cls.TOTAL_QUESTIONS - len(selected_items)
-                backfill_pool = list(
-                    QuizQuestion.objects.filter(
-                        is_active=True,
-                        is_deleted=False,
-                    ).exclude(id__in=selected_ids)
-                )
-                if backfill_pool:
-                    extra = random.sample(backfill_pool, min(len(backfill_pool), needed))
-                    for q in extra:
-                        selected_ids.add(q.id)
-                        selected_items.append(cls._serialize_quiz_question(q))
+            if len(selected_ids) < cls.TOTAL_QUESTIONS:
+                needed = cls.TOTAL_QUESTIONS - len(selected_ids)
+                backfill = [
+                    qid
+                    for pool in id_pools.values()
+                    for qid in pool
+                    if qid not in selected_set
+                ]
+                if backfill:
+                    extra = random.sample(backfill, min(len(backfill), needed))
+                    selected_ids.extend(extra)
+                    selected_set.update(extra)
 
+            # Single query fetching only the 20 sampled rows
+            rows = list(QuizQuestion.objects.filter(id__in=selected_ids))
+            selected_items = [cls._serialize_quiz_question(q) for q in rows]
             random.shuffle(selected_items)
             return selected_items
 
@@ -529,11 +543,12 @@ class ExamEngineService:
         return cls.serialize_session(cls._load(session.id))
 
     @classmethod
-    def _load(cls, session_id: Any) -> Optional[ExamSession]:
+    def _load(cls, session_id: Any, include_events: bool = False) -> Optional[ExamSession]:
         try:
+            prefetches = ["session_questions", "proctoring_events"] if include_events else ["session_questions"]
             return (
-                ExamSession.objects.select_related("student", "cohort", "exam")
-                .prefetch_related("session_questions")
+                ExamSession.objects.select_related("student", "cohort", "exam", "certificate")
+                .prefetch_related(*prefetches)
                 .get(id=session_id)
             )
         except Exception:
@@ -541,15 +556,9 @@ class ExamEngineService:
 
     @classmethod
     def get_session(cls, session_id: str, include_events: bool = False) -> Optional[Dict[str, Any]]:
-        session = cls._load(session_id)
+        session = cls._load(session_id, include_events=include_events)
         if not session:
             return None
-        if include_events:
-            session = (
-                ExamSession.objects.select_related("student", "cohort", "exam")
-                .prefetch_related("session_questions", "proctoring_events")
-                .get(id=session.id)
-            )
         return cls.serialize_session(session, include_events=include_events)
 
     @classmethod
@@ -698,6 +707,44 @@ class ExamEngineService:
             return {"event_type": "HEARTBEAT", "is_violation": False, **hb}
         request_meta = request_meta or {}
 
+        # Pre-check session state & upload evidence BEFORE acquiring the DB row lock
+        # so object-storage network latency never stalls concurrent answer/heartbeat writes.
+        session_meta = (
+            ExamSession.objects.filter(id=session_id)
+            .values("id", "status", "expires_at", "track")
+            .first()
+        )
+        if not session_meta:
+            raise ValueError(f"Exam session {session_id} not found.")
+        if session_meta["status"] != ExamSessionStatus.ACTIVE:
+            raise ValueError(f"Session is not active (status '{session_meta['status']}').")
+        now_pre = timezone.now()
+        if session_meta["expires_at"] and now_pre > session_meta["expires_at"]:
+            raise ValueError("Examination session has expired.")
+
+        proctored_pre = session_meta["track"] in ExamSession.REVIEWED_TRACKS
+        weight = ProctoringEvent.VIOLATION_WEIGHTS.get(event_type, 0)
+        is_violation_pre = proctored_pre and (weight > 0 or event_type in ProctoringEvent.FLAG_MEDIA_TYPES)
+
+        saved_snapshot_name = ""
+        saved_media_name = ""
+        if proctored_pre and (event_type in ProctoringEvent.EVIDENCE_TYPES or is_violation_pre):
+            if snapshot_image:
+                image_file = decode_image(snapshot_image)
+                if image_file:
+                    tmp_evt = ProctoringEvent()
+                    tmp_evt.snapshot_image.save(image_file.name, image_file, save=False)
+                    saved_snapshot_name = tmp_evt.snapshot_image.name
+            if media_file:
+                from apps.core.validators import validate_proctoring_media_upload
+                try:
+                    safe_media = validate_proctoring_media_upload(media_file, max_size_mb=25)
+                    tmp_evt = ProctoringEvent()
+                    tmp_evt.media_file.save(safe_media.name, safe_media, save=False)
+                    saved_media_name = tmp_evt.media_file.name
+                except Exception:
+                    pass
+
         with transaction.atomic():
             session = ExamSession.objects.select_for_update().filter(id=session_id).first()
             if not session:
@@ -709,7 +756,6 @@ class ExamEngineService:
             if session.expires_at and now > session.expires_at:
                 raise ValueError("Examination session has expired.")
             proctored = session.requires_review
-            weight = ProctoringEvent.VIOLATION_WEIGHTS.get(event_type, 0)
             is_violation = proctored and (weight > 0 or event_type in ProctoringEvent.FLAG_MEDIA_TYPES)
             if is_violation:
                 severity = "FLAG"
@@ -728,10 +774,6 @@ class ExamEngineService:
             if len(json.dumps(clean_meta, default=str)) > MAX_METADATA_CHARS:
                 clean_meta = {"truncated": True}
 
-            image_file = None
-            if proctored and snapshot_image and (event_type in ProctoringEvent.EVIDENCE_TYPES or is_violation):
-                image_file = decode_image(snapshot_image)
-
             event = ProctoringEvent(
                 session=session,
                 event_type=event_type,
@@ -740,15 +782,10 @@ class ExamEngineService:
                 metadata=clean_meta,
                 is_violation=is_violation,
             )
-            if image_file:
-                event.snapshot_image.save(image_file.name, image_file, save=False)
-            if proctored and media_file and (event_type in ProctoringEvent.EVIDENCE_TYPES or is_violation):
-                from apps.core.validators import validate_proctoring_media_upload
-                try:
-                    safe_media = validate_proctoring_media_upload(media_file, max_size_mb=25)
-                    event.media_file.save(safe_media.name, safe_media, save=False)
-                except Exception:
-                    pass
+            if saved_snapshot_name:
+                event.snapshot_image.name = saved_snapshot_name
+            if saved_media_name:
+                event.media_file.name = saved_media_name
             event.save()
 
             updates: Dict[str, Any] = {"last_heartbeat_at": now}

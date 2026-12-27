@@ -121,6 +121,9 @@ class EnterpriseRegistration(UUIDModel, TimeStampedModel):
         verbose_name = _("Enterprise Registration")
         verbose_name_plural = _("Enterprise Registrations")
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["status", "-created_at"], name="acc_entreg_stat_created_idx"),
+        ]
 
     def __str__(self) -> str:
         return f"{self.institution_name} ({self.phone_number})"

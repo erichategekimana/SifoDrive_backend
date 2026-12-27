@@ -4,6 +4,7 @@ apps/lms/views/tutor_assignment_views.py
 Views for Training Admin assigning Curricula and Courses to Tutors.
 """
 
+from django.db.models import Count, Prefetch
 from rest_framework import status
 from rest_framework.exceptions import NotFound, PermissionDenied
 from rest_framework.response import Response
@@ -45,7 +46,35 @@ class AdminTutorsListView(SuccessResponseMixin, APIView):
     permission_classes = [IsTrainingAdminOrAbove]
 
     def get(self, request):
-        tutors = User.objects.filter(role=UserRole.TUTOR).order_by("-created_at")
+        from apps.lms.models import Cohort
+
+        tutors = (
+            User.objects.filter(role=UserRole.TUTOR)
+            .prefetch_related(
+                Prefetch(
+                    "curriculum_assignments",
+                    queryset=TutorCurriculumAssignment.objects.filter(
+                        is_active=True, is_deleted=False
+                    ).select_related("curriculum"),
+                    to_attr="_active_curriculum_assignments",
+                ),
+                Prefetch(
+                    "course_assignments",
+                    queryset=TutorCourseAssignment.objects.filter(
+                        is_active=True, is_deleted=False
+                    ).select_related("course", "course__curriculum"),
+                    to_attr="_active_course_assignments",
+                ),
+                Prefetch(
+                    "assigned_cohorts",
+                    queryset=Cohort.objects.filter(is_active=True).annotate(
+                        _student_count=Count("students")
+                    ),
+                    to_attr="_active_assigned_cohorts",
+                ),
+            )
+            .order_by("-created_at")
+        )
         serializer = TutorAccreditationSummarySerializer(tutors, many=True)
         return self.success_response(data=serializer.data)
 

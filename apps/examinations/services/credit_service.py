@@ -1033,23 +1033,29 @@ class ExamCreditService:
         """Marks a pending payment as FAILED."""
         ref = str(reference_id)
         with cls._ledger_lock():
-            return cls._fulfill_successful_momo_payment_locked(
+            return cls._mark_payment_failed_locked(
                 reference_id=ref,
-                financial_transaction_id=financial_transaction_id,
+                reason=reason,
                 webhook_payload=webhook_payload,
             )
 
     @classmethod
-    def _fulfill_successful_momo_payment_locked(
+    def _mark_payment_failed_locked(
         cls,
         reference_id: str,
-        financial_transaction_id: Optional[str] = None,
+        reason: Optional[str] = None,
         webhook_payload: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         ref = str(reference_id)
         pending = cls._load_pending_payments()
         record_info = pending.get(ref)
         if record_info:
+            if record_info.get("status") == "COMPLETED":
+                return {
+                    "reference_id": ref,
+                    "status": "SUCCESSFUL",
+                    "message": "Payment was already confirmed.",
+                }
             record_info["status"] = "FAILED"
             record_info["failed_at"] = timezone.now().isoformat()
             if reason:
@@ -1067,63 +1073,50 @@ class ExamCreditService:
     @classmethod
     def check_payment_status(cls, reference_id: str) -> Dict[str, Any]:
         """
-        Polls MTN MoMo for payment confirmation.
-        Once SUCCESSFUL, automatically adds credits to the recipient phone ledger and PostgreSQL.
+        Polls MTN MoMo for payment confirmation without holding the global ledger lock
+        during external HTTP I/O. Once SUCCESSFUL, idempotently fulfills credits and
+        records completion in PostgreSQL.
         """
         from apps.payments.services.payment_service import PaymentService
 
         ref = str(reference_id)
+        # Fast-path read under lock for already completed / missing records
         with cls._ledger_lock():
-            return cls._fulfill_successful_momo_payment_locked(
-                reference_id=ref,
-                financial_transaction_id=financial_transaction_id,
-                webhook_payload=webhook_payload,
-            )
+            pending = cls._load_pending_payments()
+            record_info = pending.get(ref)
 
-    @classmethod
-    def _fulfill_successful_momo_payment_locked(
-        cls,
-        reference_id: str,
-        financial_transaction_id: Optional[str] = None,
-        webhook_payload: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
-        ref = str(reference_id)
-        pending = cls._load_pending_payments()
-        record_info = pending.get(ref)
+            if not record_info:
+                ledger = cls._load_ledger()
+                for recipient, rec in ledger.items():
+                    for tx in rec.get("transactions", []):
+                        if tx.get("reference_id") == ref or tx.get("tx_id", "").endswith(ref[:8].upper()):
+                            return {
+                                "reference_id": ref,
+                                "status": "SUCCESSFUL",
+                                "credits_added": tx.get("credits_added", 0),
+                                "current_balance": rec.get("credits", 0),
+                                "amount_rwf": tx.get("amount_rwf", 0),
+                                "message": "Payment confirmed! Your exam credits are ready.",
+                            }
+                return {
+                    "reference_id": ref,
+                    "status": "FAILED",
+                    "message": "Transaction reference not found.",
+                }
 
-        if not record_info:
-            # Check completed transactions in ledger as fallback
-            ledger = cls._load_ledger()
-            for recipient, rec in ledger.items():
-                for tx in rec.get("transactions", []):
-                    if tx.get("reference_id") == ref or tx.get("tx_id", "").endswith(ref[:8].upper()):
-                        return {
-                            "reference_id": ref,
-                            "status": "SUCCESSFUL",
-                            "credits_added": tx.get("credits_added", 0),
-                            "current_balance": rec.get("credits", 0),
-                            "amount_rwf": tx.get("amount_rwf", 0),
-                            "message": "Payment confirmed! Your exam credits are ready.",
-                        }
-            return {
-                "reference_id": ref,
-                "status": "FAILED",
-                "message": "Transaction reference not found.",
-            }
+            if record_info.get("status") == "COMPLETED":
+                ledger = cls._load_ledger()
+                rec = ledger.get(record_info["recipient_phone"], {})
+                return {
+                    "reference_id": ref,
+                    "status": "SUCCESSFUL",
+                    "credits_added": record_info["credits"],
+                    "current_balance": rec.get("credits", 0),
+                    "amount_rwf": record_info["amount_rwf"],
+                    "message": "Payment confirmed! Your exam credits are ready.",
+                }
 
-        if record_info.get("status") == "COMPLETED":
-            ledger = cls._load_ledger()
-            rec = ledger.get(record_info["recipient_phone"], {})
-            return {
-                "reference_id": ref,
-                "status": "SUCCESSFUL",
-                "credits_added": record_info["credits"],
-                "current_balance": rec.get("credits", 0),
-                "amount_rwf": record_info["amount_rwf"],
-                "message": "Payment confirmed! Your exam credits are ready.",
-            }
-
-        # Query MTN MoMo API
+        # Query MTN MoMo API outside the lock so other candidates aren't blocked
         momo_status = PaymentService.check_momo_status(ref)
         raw_status = (momo_status.get("status") or "PENDING").upper()
 
@@ -1133,7 +1126,6 @@ class ExamCreditService:
                 reference_id=ref,
                 financial_transaction_id=financial_tx_id,
             )
-            # Record success in PostgreSQL
             PaymentService.record_successful_transaction(
                 reference_id=ref,
                 financial_transaction_id=financial_tx_id,
@@ -1143,7 +1135,6 @@ class ExamCreditService:
         elif raw_status == "FAILED":
             reason = momo_status.get("reason") or "Payment was rejected or timed out on your phone."
             result = cls.mark_payment_failed(reference_id=ref, reason=reason)
-            # Record failure in PostgreSQL
             PaymentService.record_failed_transaction(
                 reference_id=ref,
                 reason=reason,

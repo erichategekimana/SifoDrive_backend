@@ -129,6 +129,9 @@ class QuizQuestion(BaseModel):
         verbose_name = _("Quiz Question")
         verbose_name_plural = _("Quiz Questions")
         ordering = ["domain", "question_number"]
+        indexes = [
+            models.Index(fields=["domain", "is_active", "is_deleted"], name="lms_qq_dom_act_del_idx"),
+        ]
 
     def __str__(self) -> str:
         return f"[{self.domain}] Q{self.question_number}: {self.question_text[:80]}…"
@@ -316,6 +319,9 @@ class Quiz(BaseModel):
         verbose_name = _("Quiz")
         verbose_name_plural = _("Quizzes")
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["course", "is_published", "-created_at"], name="lms_quiz_crs_pub_cr_idx"),
+        ]
 
     def __str__(self) -> str:
         return f"{self.title} ({self.course.title})"

@@ -34,7 +34,7 @@ class MTNMomoWebhookView(APIView):
     """
     permission_classes = [AllowAny]
     authentication_classes = []  # Public endpoint called by MTN gateway
-    throttle_scope = "payment"
+    throttle_scope = "momo_webhook"
 
     def _process_callback(self, request):
         payload = request.data or {}

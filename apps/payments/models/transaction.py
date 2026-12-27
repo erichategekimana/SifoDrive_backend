@@ -41,6 +41,8 @@ class Transaction(BaseModel):
             models.Index(fields=['payer', '-created_at'], name='pay_tx_payer_created_idx'),
             models.Index(fields=['recipient_phone', 'status'], name='pay_tx_recip_stat_idx'),
             models.Index(fields=['fee_type', 'status'], name='pay_tx_fee_stat_idx'),
+            models.Index(fields=['status', '-created_at'], name='pay_tx_stat_created_idx'),
+            models.Index(fields=['-created_at'], name='pay_tx_created_idx'),
         ]
 
     def __str__(self):

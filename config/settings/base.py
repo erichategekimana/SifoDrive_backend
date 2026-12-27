@@ -244,12 +244,14 @@ REST_FRAMEWORK = {
         "rest_framework.throttling.ScopedRateThrottle",
     ],
     "DEFAULT_THROTTLE_RATES": {
-        "anon": "60/hour",
+        "anon": "120/hour",
         "user": "1000/hour",
-        "login": "20/hour",       # Brute-force protection on login / password change
-        "otp": "5/hour",          # Strict OTP rate limiting
-        "payment": "30/hour",     # Payment initiation & webhooks
-        "public_form": "20/hour", # Public booking/agent/enterprise/inquiry forms
+        "login": "20/hour",           # Brute-force protection on login / password change
+        "otp": "5/hour",              # Strict OTP rate limiting
+        "payment": "30/hour",          # Payment initiation
+        "momo_webhook": "600/hour",    # MTN MoMo gateway callbacks (verified by secret/HMAC)
+        "public_form": "60/hour",      # Public booking/agent/enterprise/credit check forms
+        "analytics_track": "180/hour", # Cookie-free public page view telemetry
     },
 }
 
