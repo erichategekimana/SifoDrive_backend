@@ -121,7 +121,7 @@ class UserDataExportView(SuccessResponseMixin, generics.GenericAPIView):
         )
         certificates = list(
             Certificate.objects.filter(student=user)
-            .values("id", "certificate_number", "issued_at", "is_valid")
+            .values("id", "certificate_number", "issue_date", "is_valid")
         )
         transactions = list(
             Transaction.objects.filter(payer=user)
@@ -267,13 +267,13 @@ class WithdrawPrivacyConsentView(SuccessResponseMixin, generics.GenericAPIView):
         user.privacy_policy_accepted_at = None
         user.save(update_fields=["privacy_policy_accepted", "privacy_policy_accepted_at", "updated_at"])
         try:
-            from apps.audit.services.audit_service import AuditService
-            AuditService.log(
-                action="CONSENT_PRIVACY_WITHDRAWN",
-                actor=user,
+            from apps.audit.models import AuditAction, AuditLog
+            AuditLog.objects.create_log(
+                action=AuditAction.CONSENT_PRIVACY,
+                performed_by=user,
                 target_user=user,
                 request=request,
-                metadata={"policy": "privacy_policy"},
+                context={"policy": "privacy_policy", "withdrawn": True},
             )
         except Exception:
             pass

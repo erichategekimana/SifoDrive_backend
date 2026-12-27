@@ -247,10 +247,9 @@ class AdminBookingStatusUpdateView(SuccessResponseMixin, APIView):
                 from apps.audit.services.audit_service import AuditService
                 AuditService.log_booking_state_changed(
                     booking=booking,
-                    from_state=old_state,
-                    to_state=new_state,
+                    old_state=old_state,
+                    new_state=new_state,
                     performed_by=request.user,
-                    reason=notes or f"Status updated to {new_state}",
                     request=request,
                 )
             except Exception:

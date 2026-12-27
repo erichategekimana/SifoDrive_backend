@@ -341,13 +341,7 @@ class AcceptTermsOfServiceView(SuccessResponseMixin, APIView):
         request.user.accept_terms_of_service()
         try:
             from apps.audit.services.audit_service import AuditService
-            AuditService.log(
-                action="CONSENT_TOS_ACCEPTED",
-                actor=request.user,
-                target_user=request.user,
-                request=request,
-                metadata={"policy": "terms_of_service"},
-            )
+            AuditService.log_consent_tos(user=request.user, request=request)
         except Exception:
             pass
         return self.success_response(message="Terms of Service accepted. Thank you.")

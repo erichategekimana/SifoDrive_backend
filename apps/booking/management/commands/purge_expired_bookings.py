@@ -50,7 +50,11 @@ class Command(BaseCommand):
 
         if not dry and purged > 0:
             try:
-                AuditService.log_nid_purge(performed_by=None, purged_count=purged)
+                AuditService.log_data_retention_run(
+                    performed_by=None,
+                    purge_type="IREMBO_BOOKING_NID",
+                    record_count=purged,
+                )
             except Exception:
                 pass
 

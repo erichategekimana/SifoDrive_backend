@@ -62,8 +62,8 @@ SENSITIVE_PATH_RULES: list[tuple[str, set[str], str]] = [
 
     # Consent & Data Subject Rights (Rwanda Law No. 058/2021)
     ("/api/v1/auth/consent/",       {"POST"},               AuditAction.CONSENT_PRIVACY),
-    ("/api/v1/auth/me/export/",     {"GET"},                AuditAction.NID_ACCESS),
-    ("/api/v1/auth/me/delete/",     {"POST"},               AuditAction.USER_UPDATED),
+    ("/api/v1/auth/me/export/",     {"GET"},                AuditAction.PII_EXPORT),
+    ("/api/v1/auth/me/delete/",     {"POST"},               AuditAction.DATA_RETENTION_RUN),
 
     # Live Tutoring & Timetable sessions
     ("/api/v1/live-classes/",       {"POST", "PATCH", "DELETE"}, AuditAction.SYSTEM_CONFIG),
