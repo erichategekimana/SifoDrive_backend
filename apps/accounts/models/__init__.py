@@ -16,6 +16,7 @@ from apps.accounts.models.agent import (
     ServiceCommissionConfig,
 )
 from apps.accounts.models.public_analytics import PublicPageEvent
+from apps.accounts.models.platform_config import PlatformConfigSection
 
 __all__ = [
     "User",
@@ -29,4 +30,5 @@ __all__ = [
     "ServiceCommissionConfig",
     "AgentCommission",
     "PublicPageEvent",
+    "PlatformConfigSection",
 ]

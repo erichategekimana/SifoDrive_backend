@@ -95,6 +95,47 @@ class CertificateTemplate(BaseModel):
         app_label = 'examinations'
         verbose_name = _("Certificate Template")
 
+    @staticmethod
+    def _offload_signature_to_storage(value: str, label: str) -> str:
+        """If value is a Base64 data:image URL, compress and store it; return the storage URL."""
+        if not value or not value.startswith("data:image/") or "," not in value:
+            return value
+        import base64
+        import uuid
+        from io import BytesIO
+        from django.core.files.storage import default_storage
+        from apps.core.image_compression import compress_uploaded_image
+
+        try:
+            _, b64 = value.split(",", 1)
+            raw_bytes = base64.b64decode(b64)
+            content = compress_uploaded_image(
+                BytesIO(raw_bytes),
+                max_width=600,
+                max_height=240,
+                quality=85,
+                prefer_webp=True,
+                preserve_alpha=True,
+                filename=f"{label}.png",
+            )
+            ext = content.name.rsplit(".", 1)[-1].lower() if "." in content.name else "webp"
+            path = f"certificates/signatures/{label}_{uuid.uuid4().hex[:8]}.{ext}"
+            saved = default_storage.save(path, content)
+            return default_storage.url(saved)
+        except Exception:
+            return value
+
+    def save(self, *args, **kwargs):
+        if self.training_admin_signature and self.training_admin_signature.startswith("data:image/"):
+            self.training_admin_signature = self._offload_signature_to_storage(
+                self.training_admin_signature, f"{self.template_type.lower()}_admin"
+            )
+        if self.director_signature and self.director_signature.startswith("data:image/"):
+            self.director_signature = self._offload_signature_to_storage(
+                self.director_signature, f"{self.template_type.lower()}_director"
+            )
+        super().save(*args, **kwargs)
+
     def __str__(self):
         return f"Certificate Template [{self.template_type}] — {self.title}"
 

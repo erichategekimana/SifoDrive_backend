@@ -98,8 +98,9 @@ class PublicCertificateVerifyView(SuccessResponseMixin, APIView):
     throttle_scope = "public_form"
 
     def get(self, request, hash_or_code, *args, **kwargs):
+        normalized_code = (hash_or_code or "").strip().upper()
         cert = Certificate.objects.select_related("exam_session").filter(
-            Q(verification_hash=hash_or_code) | Q(certificate_number__iexact=hash_or_code)
+            Q(verification_hash=hash_or_code) | Q(certificate_number=normalized_code)
         ).first()
 
         if not cert or not cert.is_valid or not (cert.exam_session and cert.exam_session.is_published):
@@ -109,7 +110,7 @@ class PublicCertificateVerifyView(SuccessResponseMixin, APIView):
                 status_code=status.HTTP_404_NOT_FOUND,
             )
 
-        return self.success_response(
+        resp = self.success_response(
             data={
                 "is_valid": cert.is_valid,
                 "certificate_number": cert.certificate_number,
@@ -128,3 +129,5 @@ class PublicCertificateVerifyView(SuccessResponseMixin, APIView):
             },
             message="Certificate is authentic and verified in the official Sifo Drive National Registry.",
         )
+        resp["Cache-Control"] = "public, max-age=300"
+        return resp

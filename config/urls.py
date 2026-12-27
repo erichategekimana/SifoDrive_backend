@@ -24,10 +24,15 @@ admin.site.site_title = "Sifo Drive Admin Portal"
 admin.site.index_title = "Welcome to Sifo Drive Admin"
 
 
+from config.health import health_check_view
+
 # ---------------------------------------------------------------------------
 # API v1 URL Patterns
 # ---------------------------------------------------------------------------
 api_v1_patterns = [
+    # Readiness / Health Check (DB + Cache)
+    path("health/", health_check_view, name="health-check"),
+
     # Auth & Accounts
     path("auth/", include("apps.accounts.urls", namespace="accounts")),
 

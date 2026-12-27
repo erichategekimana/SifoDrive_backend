@@ -2,23 +2,28 @@
 apps/examinations/services/credit_service.py
 ============================================
 Manages exam purchase packages and credit ledger for Guest and Public candidates.
-Enables paying per exam or purchasing multi-exam bundles via MoMo paying number.
+Backed 100% by PostgreSQL (`ExamPackage`, `ExamCreditAccount`, `ExamCreditLedgerEntry`,
+and `Transaction`) with row-level `select_for_update()` locking and Redis package caching.
 """
 
-import json
 import logging
-import os
 import uuid
-from datetime import datetime
 from typing import Any, Dict, List, Optional
-from django.conf import settings
+
+from django.core.cache import cache
+from django.db import IntegrityError, transaction as db_tx
+from django.db.models import Q
 from django.utils import timezone
 
-logger = logging.getLogger(__name__)
+from apps.examinations.models.credits import (
+    EXAM_PACKAGES_CACHE_KEY,
+    ExamCreditAccount,
+    ExamCreditEntryType,
+    ExamCreditLedgerEntry,
+    ExamPackage,
+)
 
-CREDITS_FILE = os.path.join(settings.BASE_DIR, "data", "exam_credits.json")
-PACKAGES_CONFIG_FILE = os.path.join(settings.BASE_DIR, "data", "exam_packages_config.json")
-PENDING_PAYMENTS_FILE = os.path.join(settings.BASE_DIR, "data", "pending_payments.json")
+logger = logging.getLogger(__name__)
 
 
 class ExamCreditService:
@@ -203,73 +208,125 @@ class ExamCreditService:
         },
     }
 
+    # -----------------------------------------------------------------------
+    # Helpers
+    # -----------------------------------------------------------------------
+
+    @classmethod
+    def normalize_identifier(cls, phone_or_id: str) -> str:
+        clean = (phone_or_id or "").strip()
+        if "@" in clean:
+            return clean.lower()
+        return clean.replace(" ", "").replace("-", "")
+
+    @classmethod
+    def _alt_phone_key(cls, key: str) -> Optional[str]:
+        if key.startswith("07"):
+            return "+250" + key[1:]
+        if key.startswith("+250"):
+            return "0" + key[4:]
+        if key.startswith("250"):
+            return "0" + key[3:]
+        return None
+
+    @classmethod
+    def _find_account(cls, phone_or_id: str, for_update: bool = False) -> Optional[ExamCreditAccount]:
+        key = cls.normalize_identifier(phone_or_id)
+        if not key:
+            return None
+        alt = cls._alt_phone_key(key)
+        qs = ExamCreditAccount.objects.select_for_update() if for_update else ExamCreditAccount.objects.all()
+        if alt:
+            acc = qs.filter(Q(identifier=key) | Q(identifier=alt)).order_by("-credits_balance", "-updated_at").first()
+        else:
+            acc = qs.filter(identifier=key).first()
+        return acc
+
+    @classmethod
+    def _parse_uuid(cls, ref: Any) -> Optional[uuid.UUID]:
+        if isinstance(ref, uuid.UUID):
+            return ref
+        try:
+            return uuid.UUID(str(ref))
+        except Exception:
+            return None
+
+    # -----------------------------------------------------------------------
+    # Package Catalog (PostgreSQL + Redis Cache)
+    # -----------------------------------------------------------------------
+
     @classmethod
     def _load_packages_config(cls) -> Dict[str, Dict[str, Any]]:
+        cached = cache.get(EXAM_PACKAGES_CACHE_KEY)
+        if isinstance(cached, dict) and cached:
+            return cached
+
         packages_dict = {k: dict(v) for k, v in cls.PACKAGES.items()}
-        if os.path.exists(PACKAGES_CONFIG_FILE):
-            try:
-                with open(PACKAGES_CONFIG_FILE, "r", encoding="utf-8") as f:
-                    overrides = json.load(f)
-                    if isinstance(overrides, dict):
-                        for k, v in overrides.items():
-                            k_upper = k.upper()
-                            if k_upper in packages_dict and isinstance(v, dict):
-                                packages_dict[k_upper].update(v)
-                            elif isinstance(v, dict):
-                                packages_dict[k_upper] = v
-                    elif isinstance(overrides, list):
-                        for item in overrides:
-                            if isinstance(item, dict) and "key" in item:
-                                k_upper = str(item["key"]).upper()
-                                if k_upper in packages_dict:
-                                    packages_dict[k_upper].update(item)
-                                else:
-                                    packages_dict[k_upper] = item
-            except Exception as e:
-                logger.error("Failed to load packages config: %s", e)
+        try:
+            for row in ExamPackage.objects.all().order_by("sort_order", "price_per_exam_rwf", "key"):
+                packages_dict[row.key.upper()] = row.to_dict()
+        except Exception as exc:
+            logger.warning("Could not load ExamPackage rows from DB (using defaults): %s", exc)
+
+        try:
+            cache.set(EXAM_PACKAGES_CACHE_KEY, packages_dict, timeout=600)
+        except Exception:
+            pass
         return packages_dict
 
     @classmethod
     def save_packages_config(cls, packages: Any) -> Dict[str, Dict[str, Any]]:
-        """Persists package overrides to data/exam_packages_config.json."""
+        """Persists package overrides to PostgreSQL `ExamPackage` and clears cache."""
         from apps.examinations.services.exam_service import ExamService
         is_published = ExamService.is_public_exam_published()
 
-        current = cls._load_packages_config()
+        items: List[Dict[str, Any]] = []
         if isinstance(packages, list):
             for item in packages:
-                if isinstance(item, dict) and "key" in item:
-                    k_upper = str(item["key"]).upper()
-                    active_val = item.get("isActive", item.get("is_active", True)) if is_published else False
-                    clean_item = dict(item)
-                    clean_item["isActive"] = bool(active_val)
-                    clean_item["is_active"] = bool(active_val)
-                    if k_upper in current:
-                        current[k_upper].update(clean_item)
-                    else:
-                        current[k_upper] = clean_item
+                if isinstance(item, dict) and item.get("key"):
+                    items.append(item)
         elif isinstance(packages, dict):
             for k, v in packages.items():
                 if isinstance(v, dict):
-                    k_upper = str(k).upper()
-                    active_val = v.get("isActive", v.get("is_active", True)) if is_published else False
-                    clean_v = dict(v)
-                    clean_v["isActive"] = bool(active_val)
-                    clean_v["is_active"] = bool(active_val)
-                    if k_upper in current:
-                        current[k_upper].update(clean_v)
-                    else:
-                        current[k_upper] = clean_v
+                    merged = dict(v)
+                    merged.setdefault("key", k)
+                    items.append(merged)
+
+        order_map = {"BASIC": 1, "REGULAR": 2, "PREMIUM": 3, "ENTERPRISE": 4}
+        with db_tx.atomic():
+            for item in items:
+                k_upper = str(item["key"]).strip().upper()
+                base = dict(cls.PACKAGES.get(k_upper, {}))
+                base.update(item)
+                active_val = bool(base.get("isActive", base.get("is_active", True))) if is_published else False
+
+                ExamPackage.objects.update_or_create(
+                    key=k_upper,
+                    defaults={
+                        "name": str(base.get("name", "Exam")),
+                        "name_kinyarwanda": str(base.get("name_kinyarwanda", base.get("name", "Exam"))),
+                        "name_french": str(base.get("name_french", base.get("name", "Exam"))),
+                        "badge": str(base.get("badge", k_upper.title())),
+                        "description": str(base.get("description", "")),
+                        "credits": int(base.get("credits", 1) or 1),
+                        "min_exams": int(base.get("min_exams", 0) or 0),
+                        "max_exams": int(base.get("max_exams", 100) or 100),
+                        "default_exams": int(base.get("default_exams", 1) or 1),
+                        "price_per_exam_rwf": int(base.get("price_per_exam_rwf", 1000) or 0),
+                        "price_rwf": int(base.get("price_rwf", 1000) or 0),
+                        "weekly_price_rwf": int(base["weekly_price_rwf"]) if base.get("weekly_price_rwf") is not None else None,
+                        "monthly_price_rwf": int(base["monthly_price_rwf"]) if base.get("monthly_price_rwf") is not None else None,
+                        "annual_price_rwf": int(base["annual_price_rwf"]) if base.get("annual_price_rwf") is not None else None,
+                        "is_active": active_val,
+                        "sort_order": int(base.get("sort_order", order_map.get(k_upper, 99))),
+                    },
+                )
 
         try:
-            os.makedirs(os.path.dirname(PACKAGES_CONFIG_FILE), exist_ok=True)
-            with open(PACKAGES_CONFIG_FILE, "w", encoding="utf-8") as f:
-                json.dump(current, f, indent=2, ensure_ascii=False)
-            logger.info("Exam packages config successfully saved to %s", PACKAGES_CONFIG_FILE)
-        except Exception as e:
-            logger.error("Failed to save packages config: %s", e)
-
-        return current
+            cache.delete(EXAM_PACKAGES_CACHE_KEY)
+        except Exception:
+            pass
+        return cls._load_packages_config()
 
     @classmethod
     def get_package_definition(cls, package_key: str) -> Optional[Dict[str, Any]]:
@@ -286,121 +343,43 @@ class ExamCreditService:
         from apps.examinations.services.exam_service import ExamService
         if not ExamService.is_public_exam_published():
             return []
-
         all_pkgs = cls._load_packages_config()
         return [
             pkg for pkg in all_pkgs.values()
             if pkg.get("is_active", True) is not False and pkg.get("isActive", True) is not False
         ]
 
-    @classmethod
-    def _ledger_lock(cls):
-        """Process-safe exclusive file lock protecting JSON credit & payment ledgers."""
-        import contextlib
-        import fcntl
-
-        @contextlib.contextmanager
-        def _ctx():
-            lock_path = f"{CREDITS_FILE}.lock"
-            os.makedirs(os.path.dirname(lock_path), exist_ok=True)
-            with open(lock_path, "a+") as lock_file:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-
-        return _ctx()
-
-    @classmethod
-    def _load_ledger(cls) -> Dict[str, Any]:
-        if not os.path.exists(CREDITS_FILE):
-            return {}
-        try:
-            with open(CREDITS_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception as e:
-            logger.error("Failed to load exam credits ledger: %s", e)
-            return {}
-
-    @classmethod
-    def _save_ledger(cls, ledger: Dict[str, Any]) -> None:
-        try:
-            os.makedirs(os.path.dirname(CREDITS_FILE), exist_ok=True)
-            temp = f"{CREDITS_FILE}.tmp"
-            with open(temp, "w", encoding="utf-8") as f:
-                json.dump(ledger, f, indent=2, ensure_ascii=False)
-            os.replace(temp, CREDITS_FILE)
-        except Exception as e:
-            logger.error("Failed to save exam credits ledger: %s", e)
-
-    @classmethod
-    def _load_pending_payments(cls) -> Dict[str, Any]:
-        if not os.path.exists(PENDING_PAYMENTS_FILE):
-            return {}
-        try:
-            with open(PENDING_PAYMENTS_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception as e:
-            logger.error("Failed to load pending payments: %s", e)
-            return {}
-
-    @classmethod
-    def _save_pending_payments(cls, pending: Dict[str, Any]) -> None:
-        try:
-            os.makedirs(os.path.dirname(PENDING_PAYMENTS_FILE), exist_ok=True)
-            temp = f"{PENDING_PAYMENTS_FILE}.tmp"
-            with open(temp, "w", encoding="utf-8") as f:
-                json.dump(pending, f, indent=2, ensure_ascii=False)
-            os.replace(temp, PENDING_PAYMENTS_FILE)
-        except Exception as e:
-            logger.error("Failed to save pending payments: %s", e)
-
-    @classmethod
-    def normalize_identifier(cls, phone_or_id: str) -> str:
-        clean = (phone_or_id or "").strip()
-        if "@" in clean:
-            return clean.lower()
-        # Strip spaces and formatting
-        return clean.replace(" ", "").replace("-", "")
+    # -----------------------------------------------------------------------
+    # Candidate Identity & Balances
+    # -----------------------------------------------------------------------
 
     @classmethod
     def get_candidate_name(cls, phone_or_id: str) -> str:
-        """Looks up candidate's verified full name associated with a phone number or ID."""
+        """Looks up candidate's verified full name from DB credit account, transactions, or User."""
         key = cls.normalize_identifier(phone_or_id)
         if not key:
             return ""
+        alt_key = cls._alt_phone_key(key)
 
-        ledger = cls._load_ledger()
-        record = ledger.get(key, {})
-        if record.get("full_name") and "***" not in str(record["full_name"]):
-            return str(record["full_name"]).strip()
+        acc = cls._find_account(key)
+        if acc and acc.full_name and "***" not in acc.full_name:
+            return acc.full_name.strip()
 
-        # Try alternative Rwandan phone representations (+2507... vs 07...)
-        alt_key = None
-        if key.startswith("07"):
-            alt_key = "+250" + key[1:]
-        elif key.startswith("+250"):
-            alt_key = "0" + key[4:]
-        elif key.startswith("250"):
-            alt_key = "0" + key[3:]
+        try:
+            from apps.payments.models import Transaction
+            q = Q(recipient_phone=key) | (Q(recipient_phone=alt_key) if alt_key else Q(pk__in=[]))
+            tx = Transaction.objects.filter(q, fee_type="PRACTICE_EXAM_CREDITS").only("metadata").order_by("-created_at").first()
+            if tx and isinstance(tx.metadata, dict) and tx.metadata.get("full_name"):
+                name = str(tx.metadata["full_name"]).strip()
+                if name and "***" not in name:
+                    return name
+        except Exception:
+            pass
 
-        if alt_key and alt_key in ledger and ledger[alt_key].get("full_name") and "***" not in str(ledger[alt_key]["full_name"]):
-            return str(ledger[alt_key]["full_name"]).strip()
-
-        # Check pending payments
-        pending = cls._load_pending_payments()
-        for p in pending.values():
-            p_phone = cls.normalize_identifier(p.get("recipient_phone") or "")
-            if (p_phone == key or (alt_key and p_phone == alt_key)) and p.get("full_name"):
-                return str(p["full_name"]).strip()
-
-        # Check registered accounts
         try:
             from apps.accounts.models import User
-            u = User.objects.filter(phone_number=key).first()
-            if not u and alt_key:
-                u = User.objects.filter(phone_number=alt_key).first()
+            q = Q(phone_number=key) | (Q(phone_number=alt_key) if alt_key else Q(pk__in=[]))
+            u = User.objects.filter(q).only("first_name", "last_name").first()
             if u:
                 name = (getattr(u, "full_name", None) or f"{u.first_name} {u.last_name}").strip()
                 if name:
@@ -419,74 +398,46 @@ class ExamCreditService:
         if not key:
             return
 
-        ledger = cls._load_ledger()
-        record = ledger.setdefault(key, {
-            "phone_number": key,
-            "credits": 0,
-            "total_purchased": 0,
-            "total_consumed": 0,
-            "transactions": [],
-        })
-        record["full_name"] = name
-        record["updated_at"] = timezone.now().isoformat()
-
-        # Also link alternative Rwandan phone prefix if applicable
-        alt_key = None
-        if key.startswith("07"):
-            alt_key = "+250" + key[1:]
-        elif key.startswith("+250"):
-            alt_key = "0" + key[4:]
-        elif key.startswith("250"):
-            alt_key = "0" + key[3:]
-
-        if alt_key and alt_key in ledger:
-            ledger[alt_key]["full_name"] = name
-
-        cls._save_ledger(ledger)
-        logger.info("Recorded candidate identity for %s: '%s'", key, name)
+        with db_tx.atomic():
+            acc = cls._find_account(key, for_update=True)
+            if acc:
+                if acc.full_name != name:
+                    acc.full_name = name
+                    acc.save(update_fields=["full_name", "updated_at"])
+            else:
+                ExamCreditAccount.objects.create(identifier=key, full_name=name)
+        logger.info("Recorded candidate identity for %s", key)
 
     @classmethod
     def get_credit_balance(cls, phone_or_id: str) -> Dict[str, Any]:
         key = cls.normalize_identifier(phone_or_id)
-        ledger = cls._load_ledger()
-        record = ledger.get(key)
+        alt_key = cls._alt_phone_key(key)
+        acc = cls._find_account(key)
 
-        alt_key = None
-        if key.startswith("07"):
-            alt_key = "+250" + key[1:]
-        elif key.startswith("+250"):
-            alt_key = "0" + key[4:]
-        elif key.startswith("250"):
-            alt_key = "0" + key[3:]
-
-        if not record and alt_key and alt_key in ledger:
-            record = ledger[alt_key]
-
-        candidate_name = cls.get_candidate_name(key)
+        candidate_name = acc.full_name.strip() if (acc and acc.full_name and "***" not in acc.full_name) else cls.get_candidate_name(key)
 
         is_user = False
         try:
             from apps.accounts.models import User
-            u = User.objects.filter(phone_number=key).first()
-            if not u and alt_key:
-                u = User.objects.filter(phone_number=alt_key).first()
-            if u:
-                is_user = True
+            q = Q(phone_number=key) | (Q(phone_number=alt_key) if alt_key else Q(pk__in=[]))
+            is_user = User.objects.filter(q).exists()
         except Exception:
             pass
 
+        tx_count = 0
         has_activity = False
-        if record:
+        if acc:
+            tx_count = acc.ledger_entries.filter(entry_type=ExamCreditEntryType.PURCHASE).count()
             has_activity = (
-                record.get("total_purchased", 0) > 0
-                or record.get("total_consumed", 0) > 0
-                or len(record.get("transactions", [])) > 0
-                or record.get("credits", 0) > 0
-                or bool(record.get("full_name"))
+                acc.total_purchased > 0
+                or acc.total_consumed > 0
+                or tx_count > 0
+                or acc.credits_balance > 0
+                or bool(acc.full_name)
             )
 
         is_registered = bool(has_activity or is_user or candidate_name)
-        credits_count = record.get("credits", 0) if record else 0
+        credits_count = acc.credits_balance if acc else 0
 
         is_enterprise = False
         is_unlimited = False
@@ -522,10 +473,60 @@ class ExamCreditService:
             "enterprise_name": enterprise_name,
             "membership_expires_at": membership_expires_at,
             "membership_duration": membership_duration,
-            "total_purchased": record.get("total_purchased", 0) if record else 0,
-            "total_consumed": record.get("total_consumed", 0) if record else 0,
-            "last_purchased_at": record.get("last_purchased_at") if record else None,
-            "transactions_count": len(record.get("transactions", [])) if record else 0,
+            "total_purchased": acc.total_purchased if acc else 0,
+            "total_consumed": acc.total_consumed if acc else 0,
+            "last_purchased_at": acc.last_purchased_at.isoformat() if (acc and acc.last_purchased_at) else None,
+            "transactions_count": tx_count,
+        }
+
+    # -----------------------------------------------------------------------
+    # Purchasing, MoMo Initiation, Idempotent Fulfillment & Consumption
+    # -----------------------------------------------------------------------
+
+    @classmethod
+    def _resolve_package_pricing(
+        cls,
+        package_key: str,
+        exam_count: Optional[int],
+    ) -> Dict[str, Any]:
+        pkg_key = (package_key or "").upper()
+        pkg = cls.get_package_definition(pkg_key)
+
+        if pkg and (not pkg.get("is_active", True) or not pkg.get("isActive", True)):
+            raise ValueError(f"The plan '{pkg.get('badge', package_key)}' is currently not active on public pricing.")
+
+        if pkg:
+            tier_key = pkg.get("key", pkg_key)
+            badge = pkg.get("badge", "Exam")
+            rate = int(pkg.get("price_per_exam_rwf", 1000))
+            min_c = int(pkg.get("min_exams", 1))
+            max_c = int(pkg.get("max_exams", 100))
+            default_c = int(pkg.get("default_exams", pkg.get("credits", min_c)))
+        elif pkg_key in ("BASIC", "SINGLE"):
+            tier_key, badge, rate, min_c, max_c, default_c = "BASIC", "Basic", 1000, 1, 5, 1
+        elif pkg_key in ("REGULAR", "BUNDLE_5", "BUNDLE_10"):
+            tier_key, badge, rate, min_c, max_c, default_c = "REGULAR", "Regular", 800, 6, 10, 6
+        elif pkg_key in ("PREMIUM", "UNLIMITED_PASS"):
+            tier_key, badge, rate, min_c, max_c, default_c = "PREMIUM", "Premium", 700, 11, 20, 11
+        else:
+            raise ValueError(f"Unknown package key '{package_key}'. Available: {list(cls.PACKAGES.keys())}")
+
+        if exam_count is not None and exam_count > 0:
+            count = max(min_c, min(exam_count, max_c)) if min_c and max_c else exam_count
+            price_rwf = count * rate
+        elif pkg_key in cls.LEGACY_PACKAGES and "price_rwf" in cls.LEGACY_PACKAGES[pkg_key]:
+            count = int(cls.LEGACY_PACKAGES[pkg_key]["credits"])
+            price_rwf = int(cls.LEGACY_PACKAGES[pkg_key]["price_rwf"])
+        else:
+            count = default_c
+            price_rwf = count * rate
+
+        return {
+            "pkg": pkg,
+            "tier_key": tier_key,
+            "badge": badge,
+            "count": count,
+            "price_rwf": price_rwf,
         }
 
     @classmethod
@@ -538,61 +539,16 @@ class ExamCreditService:
         user: Optional[Any] = None,
         full_name: str = "",
     ) -> Dict[str, Any]:
-        """
-        Simulates MoMo payment processing and issues exam credits to candidate account/phone.
-        Supports dynamic exam counts within tier limits:
-          - Basic: 1 - 5 exams (1000 RWF / exam)
-          - Regular: 6 - 10 exams (800 RWF / exam)
-          - Premium: 11 - 20 exams (700 RWF / exam)
-        """
+        """Direct/simulated purchase issuing exam credits atomically in PostgreSQL."""
         from apps.examinations.services.exam_service import ExamService
         if not ExamService.is_public_exam_published():
             raise ValueError("The Public Examination is currently unpublished. Practice exam plans and packages cannot be purchased.")
 
-        pkg_key = (package_key or "").upper()
-        pkg = cls.get_package_definition(pkg_key)
-
-        if pkg and (not pkg.get("is_active", True) or not pkg.get("isActive", True)):
-            raise ValueError(f"The plan '{pkg.get('badge', package_key)}' is currently not active on public pricing.")
-
-        if pkg:
-            tier_key = pkg.get("key", pkg_key)
-            badge = pkg.get("badge", "Exam")
-            rate = pkg.get("price_per_exam_rwf", 1000)
-            min_c = pkg.get("min_exams", 1)
-            max_c = pkg.get("max_exams", 100)
-            default_c = pkg.get("default_exams", pkg.get("credits", min_c))
-        elif pkg_key in ("BASIC", "SINGLE"):
-            tier_key = "BASIC"
-            badge = "Basic"
-            rate = 1000
-            min_c, max_c = 1, 5
-            default_c = 1
-        elif pkg_key in ("REGULAR", "BUNDLE_5", "BUNDLE_10"):
-            tier_key = "REGULAR"
-            badge = "Regular"
-            rate = 800
-            min_c, max_c = 6, 10
-            default_c = 6
-        elif pkg_key in ("PREMIUM", "UNLIMITED_PASS"):
-            tier_key = "PREMIUM"
-            badge = "Premium"
-            rate = 700
-            min_c, max_c = 11, 20
-            default_c = 11
-        else:
-            raise ValueError(f"Unknown package key '{package_key}'. Available: {list(cls.PACKAGES.keys())}")
-
-        if exam_count is not None and exam_count > 0:
-            count = max(min_c, min(exam_count, max_c)) if min_c and max_c else exam_count
-            price_rwf = count * rate
-        else:
-            if pkg_key in cls.LEGACY_PACKAGES and "price_rwf" in cls.LEGACY_PACKAGES[pkg_key]:
-                count = cls.LEGACY_PACKAGES[pkg_key]["credits"]
-                price_rwf = cls.LEGACY_PACKAGES[pkg_key]["price_rwf"]
-            else:
-                count = default_c
-                price_rwf = count * rate
+        resolved = cls._resolve_package_pricing(package_key, exam_count)
+        tier_key = resolved["tier_key"]
+        badge = resolved["badge"]
+        count = resolved["count"]
+        price_rwf = resolved["price_rwf"]
 
         key = cls.normalize_identifier(phone_number)
         if not key:
@@ -601,49 +557,38 @@ class ExamCreditService:
         clean_paying = cls.normalize_identifier(paying_number) or key
         now = timezone.now()
         tx_id = f"MOMO-{uuid.uuid4().hex[:10].upper()}"
-
-        ledger = cls._load_ledger()
-        record = ledger.setdefault(key, {
-            "phone_number": key,
-            "user_id": str(getattr(user, "id", "")) if user else None,
-            "credits": 0,
-            "total_purchased": 0,
-            "total_consumed": 0,
-            "transactions": [],
-        })
-
-        if full_name:
-            record["full_name"] = str(full_name).strip()
-
-        record["credits"] += count
-        record["total_purchased"] += count
-        record["last_purchased_at"] = now.isoformat()
-
         package_name = f"{count} Exam"
-        tx_entry = {
-            "tx_id": tx_id,
-            "package": tier_key,
-            "package_name": package_name,
-            "credits_added": count,
-            "amount_rwf": price_rwf,
-            "paying_number": clean_paying,
-            "recipient_phone": key,
-            "status": "COMPLETED",
-            "created_at": now.isoformat(),
-        }
-        record.setdefault("transactions", []).append(tx_entry)
 
-        # If user id provided, map it also to user_id key
-        if user and hasattr(user, "id"):
-            u_id = str(user.id)
-            if u_id != key:
-                ledger[u_id] = record
+        with db_tx.atomic():
+            acc = cls._find_account(key, for_update=True)
+            if not acc:
+                acc = ExamCreditAccount.objects.create(
+                    identifier=key,
+                    user=user if (user and getattr(user, "is_authenticated", False)) else None,
+                    full_name=(full_name or "").strip(),
+                )
+            elif full_name:
+                acc.full_name = str(full_name).strip()
 
-        cls._save_ledger(ledger)
-        logger.info(
-            "Issued %d credits to %s for package %s (tx: %s, paying: %s, amount: %d RWF)",
-            count, key, tier_key, tx_id, clean_paying, price_rwf
-        )
+            acc.credits_balance += count
+            acc.total_purchased += count
+            acc.last_purchased_at = now
+            acc.save(update_fields=["full_name", "credits_balance", "total_purchased", "last_purchased_at", "updated_at"])
+
+            ExamCreditLedgerEntry.objects.create(
+                account=acc,
+                entry_type=ExamCreditEntryType.PURCHASE,
+                delta=count,
+                balance_after=acc.credits_balance,
+                tx_id=tx_id,
+                reference_id=None,
+                package_key=tier_key,
+                package_name=package_name,
+                amount_rwf=price_rwf,
+                paying_number=clean_paying,
+                status="COMPLETED",
+            )
+            current_balance = acc.credits_balance
 
         return {
             "tx_id": tx_id,
@@ -656,7 +601,7 @@ class ExamCreditService:
                 "badge": badge,
             },
             "credits_added": count,
-            "current_balance": record["credits"],
+            "current_balance": current_balance,
             "paying_number": clean_paying,
             "recipient_phone": key,
             "message": f"Successfully purchased {package_name}. {count} exam credits added.",
@@ -673,49 +618,18 @@ class ExamCreditService:
         user: Optional[Any] = None,
         enterprise_duration: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """
-        Initiates real MoMo RequestToPay via MTN MoMo Collection API.
-        Returns reference_id, amount_rwf, and status='PENDING'.
-        """
+        """Initiates MoMo RequestToPay and persists the pending `Transaction` in PostgreSQL."""
         from apps.examinations.services.exam_service import ExamService
         from apps.payments.services.payment_service import PaymentService
 
         if not ExamService.is_public_exam_published():
             raise ValueError("The Public Examination is currently unpublished. Practice exam plans and packages cannot be purchased.")
 
-        pkg_key = (package_key or "").upper()
-        pkg = cls.get_package_definition(pkg_key)
-
-        if pkg and (not pkg.get("is_active", True) or not pkg.get("isActive", True)):
-            raise ValueError(f"The plan '{pkg.get('badge', package_key)}' is currently not active on public pricing.")
-
-        if pkg:
-            tier_key = pkg.get("key", pkg_key)
-            badge = pkg.get("badge", "Exam")
-            rate = pkg.get("price_per_exam_rwf", 1000)
-            min_c = pkg.get("min_exams", 1)
-            max_c = pkg.get("max_exams", 100)
-            default_c = pkg.get("default_exams", pkg.get("credits", min_c))
-        elif pkg_key in ("BASIC", "SINGLE"):
-            tier_key = "BASIC"
-            badge = "Basic"
-            rate = 1000
-            min_c, max_c = 1, 5
-            default_c = 1
-        elif pkg_key in ("REGULAR", "BUNDLE_5", "BUNDLE_10"):
-            tier_key = "REGULAR"
-            badge = "Regular"
-            rate = 800
-            min_c, max_c = 6, 10
-            default_c = 6
-        elif pkg_key in ("PREMIUM", "UNLIMITED_PASS"):
-            tier_key = "PREMIUM"
-            badge = "Premium"
-            rate = 700
-            min_c, max_c = 11, 20
-            default_c = 11
-        else:
-            raise ValueError(f"Unknown package key '{package_key}'. Available: {list(cls.PACKAGES.keys())}")
+        resolved = cls._resolve_package_pricing(package_key, exam_count)
+        pkg = resolved["pkg"]
+        tier_key = resolved["tier_key"]
+        count = resolved["count"]
+        price_rwf = resolved["price_rwf"]
 
         enterprise_id = ""
         enterprise_name = ""
@@ -747,16 +661,6 @@ class ExamCreditService:
             enterprise_id = str(ent_reg.id)
             enterprise_name = ent_reg.institution_name
             full_name = enterprise_name
-        elif exam_count is not None and exam_count > 0:
-            count = max(min_c, min(exam_count, max_c)) if min_c and max_c else exam_count
-            price_rwf = count * rate
-        else:
-            if pkg_key in cls.LEGACY_PACKAGES and "price_rwf" in cls.LEGACY_PACKAGES[pkg_key]:
-                count = cls.LEGACY_PACKAGES[pkg_key]["credits"]
-                price_rwf = cls.LEGACY_PACKAGES[pkg_key]["price_rwf"]
-            else:
-                count = default_c
-                price_rwf = count * rate
 
         key = cls.normalize_identifier(phone_number)
         if not key:
@@ -766,11 +670,14 @@ class ExamCreditService:
             cls.record_candidate_identity(key, full_name)
 
         clean_paying = cls.normalize_identifier(paying_number) or key
-        package_name = f"Enterprise ({ent_duration.title()})" if tier_key == "ENTERPRISE" else (f"{count} Exam" if count == 1 else f"{count} Exams")
+        package_name = (
+            f"Enterprise ({ent_duration.title()})"
+            if tier_key == "ENTERPRISE"
+            else (f"{count} Exam" if count == 1 else f"{count} Exams")
+        )
         external_id = f"SIFO-{uuid.uuid4().hex[:8].upper()}"
         agent_id = str(user.id) if user and getattr(user, "role", None) == "AGENT" else None
 
-        # Trigger MTN MoMo RequestToPay and record pending transaction in PostgreSQL
         momo_res = PaymentService.initiate_momo_charge(
             amount=price_rwf,
             payer_phone=clean_paying,
@@ -785,37 +692,15 @@ class ExamCreditService:
             metadata={
                 "full_name": full_name or "",
                 "exam_count": count,
+                "package_name": package_name,
                 "agent_id": agent_id,
                 "enterprise_id": enterprise_id,
+                "enterprise_name": enterprise_name,
                 "enterprise_duration": ent_duration,
             },
         )
 
         ref_id = momo_res["reference_id"]
-        now = timezone.now()
-
-        # Save pending purchase record
-        pending = cls._load_pending_payments()
-        pending[ref_id] = {
-            "reference_id": ref_id,
-            "external_id": external_id,
-            "recipient_phone": key,
-            "paying_number": clean_paying,
-            "full_name": full_name or "",
-            "user_id": str(getattr(user, "id", "")) if user else None,
-            "agent_id": agent_id,
-            "enterprise_id": enterprise_id,
-            "enterprise_name": enterprise_name,
-            "enterprise_duration": ent_duration,
-            "package_key": tier_key,
-            "package_name": package_name,
-            "credits": count,
-            "amount_rwf": price_rwf,
-            "status": "PENDING",
-            "created_at": now.isoformat(),
-        }
-        cls._save_pending_payments(pending)
-
         return {
             "reference_id": ref_id,
             "status": "PENDING",
@@ -835,169 +720,161 @@ class ExamCreditService:
         webhook_payload: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
-        Idempotently fulfills exam credits upon verified MoMo payment.
-        Used by both live status polling and asynchronous webhooks.
+        Idempotently fulfills exam credits in PostgreSQL upon verified MoMo payment.
+        Uses row-level locking on `Transaction` & `ExamCreditAccount` plus a unique
+        constraint on `ExamCreditLedgerEntry.reference_id`.
         """
-        ref = str(reference_id)
-        with cls._ledger_lock():
-            return cls._fulfill_successful_momo_payment_locked(
-                reference_id=ref,
-                financial_transaction_id=financial_transaction_id,
-                webhook_payload=webhook_payload,
-            )
+        from apps.payments.models import Transaction
 
-    @classmethod
-    def _fulfill_successful_momo_payment_locked(
-        cls,
-        reference_id: str,
-        financial_transaction_id: Optional[str] = None,
-        webhook_payload: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
         ref = str(reference_id)
-        pending = cls._load_pending_payments()
-        record_info = pending.get(ref)
-
-        if not record_info:
-            # Fallback: check if already in ledger
-            ledger = cls._load_ledger()
-            for recipient, rec in ledger.items():
-                for tx in rec.get("transactions", []):
-                    if tx.get("reference_id") == ref or tx.get("tx_id", "").endswith(ref[:8].upper()):
-                        return {
-                            "reference_id": ref,
-                            "status": "SUCCESSFUL",
-                            "credits_added": tx.get("credits_added", 0),
-                            "current_balance": rec.get("credits", 0),
-                            "amount_rwf": tx.get("amount_rwf", 0),
-                            "access_token": cls.generate_candidate_access_token(recipient),
-                            "message": "Payment confirmed! Your exam credits are ready.",
-                        }
+        ref_uuid = cls._parse_uuid(ref)
+        if not ref_uuid:
             return {
                 "reference_id": ref,
                 "status": "FAILED",
-                "message": "Transaction reference not found in pending payments.",
+                "message": "Invalid transaction reference.",
             }
 
-        # If already completed, return without re-adding credits (Idempotency)
-        if record_info.get("status") == "COMPLETED":
-            ledger = cls._load_ledger()
-            rec = ledger.get(record_info["recipient_phone"], {})
-            by_agent = bool(record_info.get("agent_id"))
-            return {
-                "reference_id": ref,
-                "status": "SUCCESSFUL",
-                "credits_added": record_info["credits"],
-                "current_balance": rec.get("credits", 0),
-                "is_enterprise": record_info.get("package_key") == "ENTERPRISE",
-                "is_unlimited": record_info.get("package_key") == "ENTERPRISE",
-                "enterprise_name": record_info.get("enterprise_name", ""),
-                "amount_rwf": record_info["amount_rwf"],
-                "access_token": cls.generate_candidate_access_token(record_info["recipient_phone"], issued_by_agent=by_agent),
-                "session_ttl_seconds": cls.AGENT_CANDIDATE_ACCESS_MAX_AGE if by_agent else cls.CANDIDATE_ACCESS_MAX_AGE,
-                "message": "Payment confirmed! Your exam credits are ready.",
-            }
+        with db_tx.atomic():
+            tx = Transaction.objects.select_for_update().filter(idempotency_key=ref_uuid).first()
+            if not tx:
+                # Fallback check if already fulfilled in ledger
+                existing = ExamCreditLedgerEntry.objects.select_related("account").filter(reference_id=ref).first()
+                if existing:
+                    return {
+                        "reference_id": ref,
+                        "status": "SUCCESSFUL",
+                        "credits_added": existing.delta,
+                        "current_balance": existing.account.credits_balance,
+                        "amount_rwf": existing.amount_rwf,
+                        "access_token": cls.generate_candidate_access_token(existing.account.identifier),
+                        "message": "Payment confirmed! Your exam credits are ready.",
+                    }
+                return {
+                    "reference_id": ref,
+                    "status": "FAILED",
+                    "message": "Transaction reference not found.",
+                }
 
-        # Fulfill the purchase
-        key = record_info["recipient_phone"]
-        count = record_info["credits"]
-        price_rwf = record_info["amount_rwf"]
-        clean_paying = record_info["paying_number"]
-        tier_key = record_info["package_key"]
-        package_name = record_info["package_name"]
-        agent_id = record_info.get("agent_id")
-        ent_id = record_info.get("enterprise_id")
-        ent_duration = record_info.get("enterprise_duration", "")
-        now = timezone.now()
-        tx_id = f"MOMO-{ref[:8].upper()}"
+            meta = tx.metadata if isinstance(tx.metadata, dict) else {}
+            key = cls.normalize_identifier(tx.recipient_phone or tx.phone_number)
+            count = int(tx.credits_added or meta.get("exam_count") or 0)
+            price_rwf = int(tx.amount or 0)
+            tier_key = (tx.package_key or "").upper()
+            package_name = str(meta.get("package_name") or (f"{count} Exam" if count == 1 else f"{count} Exams"))
+            agent_id = meta.get("agent_id")
+            ent_id = meta.get("enterprise_id")
+            ent_name = str(meta.get("enterprise_name") or "")
+            ent_duration = str(meta.get("enterprise_duration") or "")
+            by_agent = bool(agent_id)
+            is_enterprise = tier_key == "ENTERPRISE" and bool(ent_id)
+            now = timezone.now()
+            tx_id = f"MOMO-{ref[:8].upper()}"
 
-        agent_user = None
-        if agent_id:
-            try:
-                from apps.accounts.models import User
-                agent_user = User.objects.filter(id=agent_id).first()
-            except Exception:
-                agent_user = None
+            # Idempotency: already marked SUCCESSFUL
+            if tx.status == "SUCCESSFUL":
+                acc = cls._find_account(key)
+                return {
+                    "reference_id": ref,
+                    "status": "SUCCESSFUL",
+                    "credits_added": count,
+                    "current_balance": acc.credits_balance if acc else 0,
+                    "is_enterprise": is_enterprise,
+                    "is_unlimited": is_enterprise,
+                    "enterprise_name": ent_name,
+                    "amount_rwf": price_rwf,
+                    "access_token": cls.generate_candidate_access_token(key, issued_by_agent=by_agent),
+                    "session_ttl_seconds": cls.AGENT_CANDIDATE_ACCESS_MAX_AGE if by_agent else cls.CANDIDATE_ACCESS_MAX_AGE,
+                    "message": "Payment confirmed! Your exam credits are ready.",
+                }
 
-        is_enterprise = tier_key == "ENTERPRISE" and bool(ent_id)
-        membership_expires_at = None
-        current_balance = 0
+            agent_user = None
+            if agent_id:
+                try:
+                    from apps.accounts.models import User
+                    agent_user = User.objects.filter(id=agent_id).first()
+                except Exception:
+                    agent_user = None
 
-        if is_enterprise:
-            from apps.accounts.models.enterprise import EnterpriseRegistration
-            from apps.examinations.models.enterprise_membership import EnterpriseExamMembership
+            membership_expires_at = None
+            current_balance = 0
 
-            ent_reg = EnterpriseRegistration.objects.filter(id=ent_id).first()
-            if ent_reg:
-                membership = EnterpriseExamMembership.grant_or_extend(
-                    enterprise=ent_reg,
-                    duration=ent_duration,
-                    agent_user=agent_user,
-                    reference_id=ref,
+            if is_enterprise:
+                from apps.accounts.models.enterprise import EnterpriseRegistration
+                from apps.examinations.models.enterprise_membership import EnterpriseExamMembership
+
+                ent_reg = EnterpriseRegistration.objects.filter(id=ent_id).first()
+                if ent_reg:
+                    membership = EnterpriseExamMembership.grant_or_extend(
+                        enterprise=ent_reg,
+                        duration=ent_duration,
+                        agent_user=agent_user,
+                        reference_id=ref,
+                    )
+                    membership_expires_at = membership.expires_at.isoformat()
+            else:
+                # Double-check ledger entry uniqueness for idempotency
+                existing = ExamCreditLedgerEntry.objects.select_related("account").filter(reference_id=ref).first()
+                if existing:
+                    current_balance = existing.account.credits_balance
+                else:
+                    acc = cls._find_account(key, for_update=True)
+                    if not acc:
+                        acc = ExamCreditAccount.objects.create(
+                            identifier=key,
+                            user=tx.payer,
+                            full_name=str(meta.get("full_name") or "").strip(),
+                        )
+                    elif meta.get("full_name"):
+                        acc.full_name = str(meta["full_name"]).strip()
+
+                    acc.credits_balance += count
+                    acc.total_purchased += count
+                    acc.last_purchased_at = now
+                    acc.save(update_fields=["full_name", "credits_balance", "total_purchased", "last_purchased_at", "updated_at"])
+
+                    try:
+                        ExamCreditLedgerEntry.objects.create(
+                            account=acc,
+                            entry_type=ExamCreditEntryType.PURCHASE,
+                            delta=count,
+                            balance_after=acc.credits_balance,
+                            tx_id=tx_id,
+                            reference_id=ref,
+                            financial_transaction_id=str(financial_transaction_id or ""),
+                            package_key=tier_key,
+                            package_name=package_name,
+                            amount_rwf=price_rwf,
+                            paying_number=tx.phone_number,
+                            status="COMPLETED",
+                        )
+                    except IntegrityError:
+                        pass
+                    current_balance = acc.credits_balance
+
+            # Mark Transaction SUCCESSFUL
+            tx.status = "SUCCESSFUL"
+            if financial_transaction_id:
+                tx.provider_transaction_id = str(financial_transaction_id)
+            tx.completed_at = now
+            if webhook_payload:
+                tx.webhook_payload = webhook_payload
+            tx.save(update_fields=["status", "provider_transaction_id", "completed_at", "webhook_payload", "updated_at"])
+
+            if agent_user:
+                from apps.accounts.constants import CommissionServiceType
+                from apps.accounts.services.agent_service import AgentService
+                AgentService.try_record_public_service_commission(
+                    user=agent_user,
+                    service_type=CommissionServiceType.EXAM_PURCHASE,
+                    service_reference=ref,
+                    amount_paid_by_client=price_rwf,
+                    exam_count=count,
+                    enterprise_duration=ent_duration,
+                    client_name=ent_name or str(meta.get("full_name") or ""),
+                    client_phone=key,
+                    notes=f"Exam purchase ({package_name}) for {key}",
                 )
-                membership_expires_at = membership.expires_at.isoformat()
-        else:
-            ledger = cls._load_ledger()
-            rec = ledger.setdefault(key, {
-                "phone_number": key,
-                "user_id": record_info.get("user_id"),
-                "credits": 0,
-                "total_purchased": 0,
-                "total_consumed": 0,
-                "transactions": [],
-            })
-            if record_info.get("full_name"):
-                rec["full_name"] = str(record_info["full_name"]).strip()
-
-            rec["credits"] += count
-            rec["total_purchased"] += count
-            rec["last_purchased_at"] = now.isoformat()
-
-            tx_entry = {
-                "tx_id": tx_id,
-                "reference_id": ref,
-                "financial_transaction_id": financial_transaction_id,
-                "package": tier_key,
-                "package_name": package_name,
-                "credits_added": count,
-                "amount_rwf": price_rwf,
-                "paying_number": clean_paying,
-                "recipient_phone": key,
-                "status": "COMPLETED",
-                "created_at": now.isoformat(),
-            }
-            rec.setdefault("transactions", []).append(tx_entry)
-
-            # Map user_id if present
-            u_id = record_info.get("user_id")
-            if u_id and u_id != key:
-                ledger[u_id] = rec
-
-            cls._save_ledger(ledger)
-            current_balance = rec["credits"]
-
-        if agent_user:
-            from apps.accounts.constants import CommissionServiceType
-            from apps.accounts.services.agent_service import AgentService
-            AgentService.try_record_public_service_commission(
-                user=agent_user,
-                service_type=CommissionServiceType.EXAM_PURCHASE,
-                service_reference=ref,
-                amount_paid_by_client=price_rwf,
-                exam_count=count,
-                enterprise_duration=ent_duration,
-                client_name=record_info.get("enterprise_name") or record_info.get("full_name") or "",
-                client_phone=key,
-                notes=f"Exam purchase ({package_name}) for {key}",
-            )
-
-        # Mark pending as COMPLETED
-        record_info["status"] = "COMPLETED"
-        record_info["completed_at"] = now.isoformat()
-        if financial_transaction_id:
-            record_info["financial_transaction_id"] = financial_transaction_id
-        if webhook_payload:
-            record_info["webhook_payload"] = webhook_payload
-        cls._save_pending_payments(pending)
 
         from apps.core.utils import PhoneNumberUtils
         logger.info(
@@ -1005,7 +882,6 @@ class ExamCreditService:
             package_name, PhoneNumberUtils.obfuscate(key), ref, price_rwf
         )
 
-        by_agent = bool(agent_id)
         return {
             "reference_id": ref,
             "status": "SUCCESSFUL",
@@ -1013,7 +889,7 @@ class ExamCreditService:
             "current_balance": current_balance,
             "is_enterprise": is_enterprise,
             "is_unlimited": is_enterprise,
-            "enterprise_name": record_info.get("enterprise_name", ""),
+            "enterprise_name": ent_name,
             "membership_expires_at": membership_expires_at,
             "amount_rwf": price_rwf,
             "tx_id": tx_id,
@@ -1030,39 +906,26 @@ class ExamCreditService:
         reason: Optional[str] = None,
         webhook_payload: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Marks a pending payment as FAILED."""
-        ref = str(reference_id)
-        with cls._ledger_lock():
-            return cls._mark_payment_failed_locked(
-                reference_id=ref,
-                reason=reason,
-                webhook_payload=webhook_payload,
-            )
+        """Atomically marks a pending MoMo payment as FAILED unless already SUCCESSFUL."""
+        from apps.payments.models import Transaction
 
-    @classmethod
-    def _mark_payment_failed_locked(
-        cls,
-        reference_id: str,
-        reason: Optional[str] = None,
-        webhook_payload: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
         ref = str(reference_id)
-        pending = cls._load_pending_payments()
-        record_info = pending.get(ref)
-        if record_info:
-            if record_info.get("status") == "COMPLETED":
-                return {
-                    "reference_id": ref,
-                    "status": "SUCCESSFUL",
-                    "message": "Payment was already confirmed.",
-                }
-            record_info["status"] = "FAILED"
-            record_info["failed_at"] = timezone.now().isoformat()
-            if reason:
-                record_info["failed_reason"] = reason
-            if webhook_payload:
-                record_info["webhook_payload"] = webhook_payload
-            cls._save_pending_payments(pending)
+        ref_uuid = cls._parse_uuid(ref)
+        if ref_uuid:
+            with db_tx.atomic():
+                tx = Transaction.objects.select_for_update().filter(idempotency_key=ref_uuid).first()
+                if tx and tx.status == "SUCCESSFUL":
+                    return {
+                        "reference_id": ref,
+                        "status": "SUCCESSFUL",
+                        "message": "Payment was already confirmed.",
+                    }
+                if tx and tx.status != "FAILED":
+                    tx.status = "FAILED"
+                    tx.failed_reason = (reason or "Payment was rejected or timed out on your phone.")[:500]
+                    if webhook_payload:
+                        tx.webhook_payload = webhook_payload
+                    tx.save(update_fields=["status", "failed_reason", "webhook_payload", "updated_at"])
 
         return {
             "reference_id": ref,
@@ -1073,73 +936,63 @@ class ExamCreditService:
     @classmethod
     def check_payment_status(cls, reference_id: str) -> Dict[str, Any]:
         """
-        Polls MTN MoMo for payment confirmation without holding the global ledger lock
-        during external HTTP I/O. Once SUCCESSFUL, idempotently fulfills credits and
-        records completion in PostgreSQL.
+        Checks PostgreSQL `Transaction` first; if still pending, polls MTN MoMo outside
+        any DB lock and idempotently fulfills or fails.
         """
+        from apps.payments.models import Transaction
         from apps.payments.services.payment_service import PaymentService
 
         ref = str(reference_id)
-        # Fast-path read under lock for already completed / missing records
-        with cls._ledger_lock():
-            pending = cls._load_pending_payments()
-            record_info = pending.get(ref)
+        ref_uuid = cls._parse_uuid(ref)
+        if not ref_uuid:
+            return {"reference_id": ref, "status": "FAILED", "message": "Transaction reference not found."}
 
-            if not record_info:
-                ledger = cls._load_ledger()
-                for recipient, rec in ledger.items():
-                    for tx in rec.get("transactions", []):
-                        if tx.get("reference_id") == ref or tx.get("tx_id", "").endswith(ref[:8].upper()):
-                            return {
-                                "reference_id": ref,
-                                "status": "SUCCESSFUL",
-                                "credits_added": tx.get("credits_added", 0),
-                                "current_balance": rec.get("credits", 0),
-                                "amount_rwf": tx.get("amount_rwf", 0),
-                                "message": "Payment confirmed! Your exam credits are ready.",
-                            }
-                return {
-                    "reference_id": ref,
-                    "status": "FAILED",
-                    "message": "Transaction reference not found.",
-                }
-
-            if record_info.get("status") == "COMPLETED":
-                ledger = cls._load_ledger()
-                rec = ledger.get(record_info["recipient_phone"], {})
+        tx = Transaction.objects.filter(idempotency_key=ref_uuid).first()
+        if not tx:
+            existing = ExamCreditLedgerEntry.objects.select_related("account").filter(reference_id=ref).first()
+            if existing:
                 return {
                     "reference_id": ref,
                     "status": "SUCCESSFUL",
-                    "credits_added": record_info["credits"],
-                    "current_balance": rec.get("credits", 0),
-                    "amount_rwf": record_info["amount_rwf"],
+                    "credits_added": existing.delta,
+                    "current_balance": existing.account.credits_balance,
+                    "amount_rwf": existing.amount_rwf,
                     "message": "Payment confirmed! Your exam credits are ready.",
                 }
+            return {"reference_id": ref, "status": "FAILED", "message": "Transaction reference not found."}
 
-        # Query MTN MoMo API outside the lock so other candidates aren't blocked
+        if tx.status == "SUCCESSFUL":
+            key = cls.normalize_identifier(tx.recipient_phone or tx.phone_number)
+            acc = cls._find_account(key)
+            return {
+                "reference_id": ref,
+                "status": "SUCCESSFUL",
+                "credits_added": int(tx.credits_added or 0),
+                "current_balance": acc.credits_balance if acc else 0,
+                "amount_rwf": int(tx.amount or 0),
+                "message": "Payment confirmed! Your exam credits are ready.",
+            }
+
+        if tx.status == "FAILED":
+            return {
+                "reference_id": ref,
+                "status": "FAILED",
+                "message": tx.failed_reason or "Payment was rejected or timed out on your phone.",
+            }
+
+        # Poll MTN MoMo API outside any database lock
         momo_status = PaymentService.check_momo_status(ref)
         raw_status = (momo_status.get("status") or "PENDING").upper()
 
         if raw_status == "SUCCESSFUL":
-            financial_tx_id = momo_status.get("financial_transaction_id")
-            result = cls.fulfill_successful_momo_payment(
+            return cls.fulfill_successful_momo_payment(
                 reference_id=ref,
-                financial_transaction_id=financial_tx_id,
+                financial_transaction_id=momo_status.get("financial_transaction_id"),
             )
-            PaymentService.record_successful_transaction(
-                reference_id=ref,
-                financial_transaction_id=financial_tx_id,
-            )
-            return result
 
-        elif raw_status == "FAILED":
+        if raw_status == "FAILED":
             reason = momo_status.get("reason") or "Payment was rejected or timed out on your phone."
-            result = cls.mark_payment_failed(reference_id=ref, reason=reason)
-            PaymentService.record_failed_transaction(
-                reference_id=ref,
-                reason=reason,
-            )
-            return result
+            return cls.mark_payment_failed(reference_id=ref, reason=reason)
 
         return {
             "reference_id": ref,
@@ -1149,44 +1002,50 @@ class ExamCreditService:
 
     @classmethod
     def consume_credit(cls, phone_or_id: str) -> bool:
-        """
-        Atomically consumes 1 exam credit under an exclusive file lock upon launching an exam attempt.
-        """
+        """Atomically consumes 1 exam credit using row-level PostgreSQL locking."""
         from apps.core.utils import PhoneNumberUtils
-        key = cls.normalize_identifier(phone_or_id)
-        with cls._ledger_lock():
-            ledger = cls._load_ledger()
-            record = ledger.get(key)
-            if not record or record.get("credits", 0) < 1:
-                return False
 
-            record["credits"] -= 1
-            record["total_consumed"] = record.get("total_consumed", 0) + 1
-            record["updated_at"] = timezone.now().isoformat()
-            cls._save_ledger(ledger)
-            remaining = record["credits"]
+        key = cls.normalize_identifier(phone_or_id)
+        with db_tx.atomic():
+            acc = cls._find_account(key, for_update=True)
+            if not acc or acc.credits_balance < 1:
+                return False
+            acc.credits_balance -= 1
+            acc.total_consumed += 1
+            acc.save(update_fields=["credits_balance", "total_consumed", "updated_at"])
+            ExamCreditLedgerEntry.objects.create(
+                account=acc,
+                entry_type=ExamCreditEntryType.CONSUME,
+                delta=-1,
+                balance_after=acc.credits_balance,
+                status="COMPLETED",
+            )
+            remaining = acc.credits_balance
+
         logger.info("Consumed 1 exam credit for %s. Remaining: %d", PhoneNumberUtils.obfuscate(key), remaining)
         return True
 
     @classmethod
     def get_all_transactions(cls) -> List[Dict[str, Any]]:
-        """
-        Retrieves all MoMo exam purchase transactions across all guest and public candidates.
-        """
-        ledger = cls._load_ledger()
-        all_txs = []
-        seen_tx_ids = set()
-        for key, record in ledger.items():
-            txs = record.get("transactions", [])
-            for tx in txs:
-                tx_id = tx.get("tx_id")
-                if tx_id and tx_id in seen_tx_ids:
-                    continue
-                if tx_id:
-                    seen_tx_ids.add(tx_id)
-                item = dict(tx)
-                if not item.get("recipient_phone"):
-                    item["recipient_phone"] = record.get("phone_number", key)
-                all_txs.append(item)
-        all_txs.sort(key=lambda x: x.get("created_at", ""), reverse=True)
-        return all_txs
+        """Retrieves all guest/public exam purchase transactions from PostgreSQL."""
+        entries = (
+            ExamCreditLedgerEntry.objects.filter(entry_type=ExamCreditEntryType.PURCHASE)
+            .select_related("account")
+            .order_by("-created_at")[:500]
+        )
+        return [
+            {
+                "tx_id": e.tx_id,
+                "reference_id": e.reference_id or "",
+                "financial_transaction_id": e.financial_transaction_id,
+                "package": e.package_key,
+                "package_name": e.package_name,
+                "credits_added": e.delta,
+                "amount_rwf": e.amount_rwf,
+                "paying_number": e.paying_number,
+                "recipient_phone": e.account.identifier,
+                "status": e.status,
+                "created_at": e.created_at.isoformat(),
+            }
+            for e in entries
+        ]

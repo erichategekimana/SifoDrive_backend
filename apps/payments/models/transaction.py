@@ -24,6 +24,7 @@ class Transaction(BaseModel):
     phone_number = models.CharField(_('Payer Phone'), max_length=20)
     status = models.CharField(_('Status'), max_length=15, choices=STATUSES, default='INITIATED', db_index=True)
     provider_transaction_id = models.CharField(_('Provider TX ID'), max_length=200, blank=True, unique=True, null=True)
+    external_id = models.CharField(_('External ID'), max_length=120, blank=True, default='', db_index=True)
     idempotency_key = models.UUIDField(_('Idempotency Key'), unique=True)
     package_key = models.CharField(_('Package Key'), max_length=50, blank=True)
     credits_added = models.PositiveIntegerField(_('Credits Added'), default=0)

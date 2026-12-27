@@ -123,6 +123,35 @@ class HelpTicketDetailView(SuccessResponseMixin, generics.RetrieveUpdateAPIView)
         if "status" in serializer.validated_data:
             ticket.status = serializer.validated_data["status"]
             ticket.save(update_fields=["status"])
+
+        # Notify ticket creator on resolution only (in-app + automated SMS via Celery)
+        try:
+            from apps.notifications.services import NotificationService
+            from apps.notifications.constants import NotificationType
+
+            if ticket.user_id and ticket.user_id != request.user.id:
+                NotificationService.send_in_app(
+                    recipient=ticket.user,
+                    notification_type=NotificationType.GENERAL,
+                    title=f"Support Ticket Resolved: {ticket.subject[:80]}",
+                    body=(ticket.admin_response or "Your support ticket has been resolved.")[:300],
+                    link="/help",
+                )
+                if getattr(ticket.user, "phone_number", None):
+                    NotificationService.send_automated_event(
+                        notification_type=NotificationType.GENERAL,
+                        phone=ticket.user.phone_number,
+                        recipient=ticket.user,
+                        context={
+                            "name": ticket.user.get_full_name() or ticket.user.phone_number,
+                            "subject": ticket.subject[:60],
+                            "message": (ticket.admin_response or "Your support ticket has been resolved.")[:140],
+                        },
+                        max_per_hour=5,
+                    )
+        except Exception as exc:
+            logger.warning("Could not dispatch ticket resolution notification: %s", exc)
+
         return self.success_response(
             data=HelpTicketSerializer(ticket, context={"request": request}).data,
             message="Ticket updated successfully.",

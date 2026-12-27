@@ -2,7 +2,10 @@ from rest_framework import viewsets, filters, permissions
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from django.core.cache import cache
 from django.db.models import Q
+from django.utils.decorators import method_decorator
+from django.views.decorators.cache import cache_page
 
 from .models import (
     TrafficLawArticle,
@@ -23,7 +26,25 @@ from .serializers import (
 )
 
 
-class TrafficLawArticleViewSet(viewsets.ReadOnlyModelViewSet):
+class CachedPublicReadMixin:
+    """Adds Redis/cache-layer + HTTP Cache-Control headers for static public corpus endpoints."""
+
+    cache_ttl_seconds = 1800  # 30 minutes
+
+    @method_decorator(cache_page(cache_ttl_seconds))
+    def list(self, request, *args, **kwargs):
+        resp = super().list(request, *args, **kwargs)
+        resp["Cache-Control"] = f"public, max-age={self.cache_ttl_seconds}"
+        return resp
+
+    @method_decorator(cache_page(cache_ttl_seconds))
+    def retrieve(self, request, *args, **kwargs):
+        resp = super().retrieve(request, *args, **kwargs)
+        resp["Cache-Control"] = f"public, max-age={self.cache_ttl_seconds}"
+        return resp
+
+
+class TrafficLawArticleViewSet(CachedPublicReadMixin, viewsets.ReadOnlyModelViewSet):
     """
     Read-only endpoint for statutory articles (Ingingo 1 to 159 + 47 bis + 56 bis).
     Lookup can be by article_code (e.g. 'art_1', 'art_47_bis') or primary key.
@@ -48,7 +69,7 @@ class TrafficLawArticleViewSet(viewsets.ReadOnlyModelViewSet):
         return qs
 
 
-class TrafficLawDefinitionViewSet(viewsets.ReadOnlyModelViewSet):
+class TrafficLawDefinitionViewSet(CachedPublicReadMixin, viewsets.ReadOnlyModelViewSet):
     """
     Read-only endpoint for the 43 statutory definitions from Article 2.
     """
@@ -60,7 +81,7 @@ class TrafficLawDefinitionViewSet(viewsets.ReadOnlyModelViewSet):
     search_fields = ["term_rw", "term_fr", "term_en", "definition_rw"]
 
 
-class TrafficSignViewSet(viewsets.ReadOnlyModelViewSet):
+class TrafficSignViewSet(CachedPublicReadMixin, viewsets.ReadOnlyModelViewSet):
     """
     Read-only endpoint for official traffic signs (64 items).
     Supports filtering by category (WARNING, PRIORITY, PROHIBITORY, MANDATORY, INFORMATORY).
@@ -81,7 +102,7 @@ class TrafficSignViewSet(viewsets.ReadOnlyModelViewSet):
         return qs
 
 
-class RoadMarkingViewSet(viewsets.ReadOnlyModelViewSet):
+class RoadMarkingViewSet(CachedPublicReadMixin, viewsets.ReadOnlyModelViewSet):
     """
     Read-only endpoint for road surface markings (16 items).
     """
@@ -94,7 +115,7 @@ class RoadMarkingViewSet(viewsets.ReadOnlyModelViewSet):
     lookup_field = "marking_code"
 
 
-class PoliceEvaluationQuestionViewSet(viewsets.ReadOnlyModelViewSet):
+class PoliceEvaluationQuestionViewSet(CachedPublicReadMixin, viewsets.ReadOnlyModelViewSet):
     """
     Read-only endpoint for official police magazine evaluation Q&As (220 items).
     """
@@ -147,15 +168,25 @@ class TrafficLawSummaryStatsView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def get(self, request, *args, **kwargs):
-        return Response({
-            "corpus": "Rwanda Traffic Law (Presidential Order No. 85/01 of 02/09/2002)",
-            "official_gazette": "Year 41 No. 22 of 15 November 2002",
-            "stats": {
-                "total_articles": TrafficLawArticle.objects.count(),
-                "total_definitions": TrafficLawDefinition.objects.count(),
-                "total_traffic_signs": TrafficSign.objects.count(),
-                "total_road_markings": RoadMarking.objects.count(),
-                "total_police_evaluations": PoliceEvaluationQuestion.objects.count(),
-                "total_practice_questions": TrafficQuestion.objects.count(),
+        cache_key = "traffic_law:summary_stats:v1"
+        payload = cache.get(cache_key)
+        if payload is None:
+            payload = {
+                "corpus": "Rwanda Traffic Law (Presidential Order No. 85/01 of 02/09/2002)",
+                "official_gazette": "Year 41 No. 22 of 15 November 2002",
+                "stats": {
+                    "total_articles": TrafficLawArticle.objects.count(),
+                    "total_definitions": TrafficLawDefinition.objects.count(),
+                    "total_traffic_signs": TrafficSign.objects.count(),
+                    "total_road_markings": RoadMarking.objects.count(),
+                    "total_police_evaluations": PoliceEvaluationQuestion.objects.count(),
+                    "total_practice_questions": TrafficQuestion.objects.count(),
+                },
             }
-        })
+            try:
+                cache.set(cache_key, payload, timeout=3600)
+            except Exception:
+                pass
+        resp = Response(payload)
+        resp["Cache-Control"] = "public, max-age=3600"
+        return resp

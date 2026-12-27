@@ -123,6 +123,7 @@ class PaymentService:
                 amount=amount,
                 currency="RWF",
                 status=initial_status,
+                external_id=str(external_id or "")[:120],
                 idempotency_key=ref_uuid,
                 package_key=package_key,
                 credits_added=credits_added,
@@ -222,14 +223,20 @@ class PaymentService:
         financial_tx_id = payload.get("financialTransactionId") or payload.get("financial_transaction_id")
         raw_status = (payload.get("status") or "").upper()
 
-        # If reference ID is missing in header/body, attempt to match externalId
+        # If reference ID is missing in header/body, look up indexed external_id in PostgreSQL
         if not ref_id and payload.get("externalId"):
             ext_id = str(payload.get("externalId"))
-            pending = ExamCreditService._load_pending_payments()
-            for k, item in pending.items():
-                if item.get("external_id") == ext_id:
-                    ref_id = k
-                    break
+            try:
+                from apps.payments.models import Transaction
+                tx_match = (
+                    Transaction.objects.filter(external_id=ext_id)
+                    .only("idempotency_key")
+                    .first()
+                )
+                if tx_match:
+                    ref_id = str(tx_match.idempotency_key)
+            except Exception as exc:
+                logger.warning("Failed indexed external_id lookup in webhook: %s", exc)
 
         if not ref_id:
             logger.error("MoMo webhook received without reference ID: %s", payload)

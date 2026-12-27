@@ -17,6 +17,9 @@ if DATABASES["default"]["PASSWORD"] in ("", "sifo_password"):  # noqa: F405
     raise ImproperlyConfigured("DB_PASSWORD must be set to a strong non-default secret in production.")
 if SMS_PROVIDER == "console":  # noqa: F405
     raise ImproperlyConfigured("SMS_PROVIDER cannot be 'console' in production.")
+if not (MTN_MOMO.get("WEBHOOK_SECRET") or "").strip():  # noqa: F405
+    import warnings
+    warnings.warn("MTN_MOMO_WEBHOOK_SECRET is empty; incoming MoMo webhooks will return HTTP 503.", RuntimeWarning)
 
 # --- Strict Security Headers & Reverse Proxy TLS ---
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
@@ -93,7 +96,7 @@ CACHES = {
         "LOCATION": env("REDIS_URL"),
         "OPTIONS": {
             "CLIENT_CLASS": "django_redis.client.DefaultClient",
-            "IGNORE_EXCEPTIONS": True,
+            "IGNORE_EXCEPTIONS": env.bool("REDIS_IGNORE_EXCEPTIONS", default=False),
             "CONNECTION_POOL_KWARGS": {"max_connections": 50},
         },
         "KEY_PREFIX": "sifo_prod",

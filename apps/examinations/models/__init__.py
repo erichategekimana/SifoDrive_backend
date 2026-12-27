@@ -24,6 +24,12 @@ from apps.examinations.models.enterprise_membership import (
     EnterpriseExamMembership,
     EnterprisePlanDuration,
 )
+from apps.examinations.models.credits import (
+    ExamCreditAccount,
+    ExamCreditEntryType,
+    ExamCreditLedgerEntry,
+    ExamPackage,
+)
 
 __all__ = [
     "Exam",
@@ -38,5 +44,9 @@ __all__ = [
     "Certificate",
     "EnterpriseExamMembership",
     "EnterprisePlanDuration",
+    "ExamPackage",
+    "ExamCreditAccount",
+    "ExamCreditEntryType",
+    "ExamCreditLedgerEntry",
 ]
 

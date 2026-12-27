@@ -96,6 +96,12 @@ from .views import (
     UserProfileView,
     WithdrawPrivacyConsentView,
 )
+from apps.accounts.views.platform_config_views import (
+    AdminPlatformConfigListView,
+    AdminPlatformConfigSectionView,
+    AdminPlatformMediaUploadView,
+    PublicPlatformConfigView,
+)
 
 app_name = "accounts"
 
@@ -189,6 +195,14 @@ urlpatterns = [
     path("admin/stats/", AdminDashboardStatsView.as_view(), name="admin-stats"),
     path("admin/analytics/", AdminPlatformAnalyticsView.as_view(), name="admin-analytics"),
     path("analytics/track/", PublicAnalyticsTrackView.as_view(), name="public-analytics-track"),
+
+    # -------------------------------------------------------------------------
+    # Platform Config & Media Upload (Section-Scoped Persistent Storage)
+    # -------------------------------------------------------------------------
+    path("config/public/", PublicPlatformConfigView.as_view(), name="platform-config-public"),
+    path("config/admin/", AdminPlatformConfigListView.as_view(), name="platform-config-admin"),
+    path("config/admin/<str:section_key>/", AdminPlatformConfigSectionView.as_view(), name="platform-config-section"),
+    path("config/media/upload/", AdminPlatformMediaUploadView.as_view(), name="platform-config-media-upload"),
 
     # -------------------------------------------------------------------------
     # Agents & Staff Control Center

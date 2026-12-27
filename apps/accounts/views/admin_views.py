@@ -16,6 +16,7 @@ Endpoints:
 import logging
 
 from django.contrib.auth import get_user_model
+from django.db import models
 from rest_framework import generics, permissions, status
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.views import APIView
@@ -58,7 +59,57 @@ class UserListView(SuccessResponseMixin, generics.ListAPIView):
         )
         if self.request.user.role == UserRole.TRAINING_ADMIN:
             qs = qs.exclude(role=UserRole.SYSTEM_ADMIN)
+
+        params = self.request.query_params
+        tuition_status = (params.get("tuition_status") or "").strip().upper()
+        if tuition_status in ("UNPAID", "CONDITIONAL", "PAID"):
+            if tuition_status == "UNPAID":
+                qs = qs.filter(
+                    models.Q(student_profile__tuition_payment_status="UNPAID")
+                    | models.Q(student_profile__tuition_payment_status__isnull=True)
+                    | models.Q(student_profile__isnull=True)
+                )
+            else:
+                qs = qs.filter(student_profile__tuition_payment_status=tuition_status)
+
+        tuition_method = (params.get("tuition_method") or "").strip().upper()
+        if tuition_method in ("MOMO", "BANK_TRANSFER", "SPONSORED"):
+            qs = qs.filter(student_profile__tuition_payment_method=tuition_method)
+
+        cohort_id = (params.get("cohort_id") or "").strip()
+        if cohort_id == "UNASSIGNED":
+            qs = qs.filter(enrolled_cohorts__isnull=True, student_profile__reserved_cohort__isnull=True)
+        elif cohort_id:
+            qs = qs.filter(
+                models.Q(enrolled_cohorts__id=cohort_id)
+                | models.Q(student_profile__reserved_cohort_id=cohort_id)
+            ).distinct()
+
         return qs
+
+    def list(self, request, *args, **kwargs):
+        response = super().list(request, *args, **kwargs)
+        if (request.query_params.get("role") or "").upper() == UserRole.STUDENT and isinstance(response.data, dict):
+            base_students = User.objects.filter(role=UserRole.STUDENT)
+            counts = base_students.aggregate(
+                total=models.Count("id"),
+                paid=models.Count("id", filter=models.Q(student_profile__tuition_payment_status="PAID")),
+                conditional=models.Count("id", filter=models.Q(student_profile__tuition_payment_status="CONDITIONAL")),
+            )
+            total = counts["total"] or 0
+            paid = counts["paid"] or 0
+            conditional = counts["conditional"] or 0
+            summary = {
+                "total": total,
+                "paid": paid,
+                "conditional": conditional,
+                "unpaid": max(0, total - paid - conditional),
+            }
+            if isinstance(response.data.get("data"), dict):
+                response.data["data"]["summary_counts"] = summary
+            else:
+                response.data["summary_counts"] = summary
+        return response
 
 
 class AdminDashboardStatsView(SuccessResponseMixin, APIView):
