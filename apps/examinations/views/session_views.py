@@ -233,10 +233,21 @@ class AdminExamPublishView(SuccessResponseMixin, APIView):
         try:
             if cohort_id:
                 result = ExamWorkflowService.publish_cohort(str(cohort_id), request.user)
-                return self.success_response(
-                    data=result,
-                    message=f"Published {result['published_count']} approved exam sessions for the cohort.",
-                )
+                pub_count = result["published_count"]
+                skipped_count = result.get("skipped_in_review_count", 0)
+                if pub_count == 0 and skipped_count > 0:
+                    msg = (
+                        f"No candidates are ready to publish. "
+                        f"{skipped_count} candidate(s) are still under review."
+                    )
+                elif skipped_count > 0:
+                    msg = (
+                        f"Published {pub_count} approved exam session(s). "
+                        f"Skipped {skipped_count} still under review."
+                    )
+                else:
+                    msg = f"Published {pub_count} approved exam session(s) for the cohort."
+                return self.success_response(data=result, message=msg)
             if session_ids:
                 result = ExamWorkflowService.publish_batch([str(sid) for sid in session_ids], request.user)
                 return self.success_response(

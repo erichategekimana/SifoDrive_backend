@@ -2,6 +2,7 @@ import logging
 from typing import Any, Dict, List
 
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from apps.accounts.models import User
@@ -158,16 +159,59 @@ class ExamWorkflowService:
             AuditService.log_exam_rejected(session, actor, session.approval_notes)
         return session
 
+    IN_REVIEW_STATUSES = (
+        ExamSessionStatus.SUBMITTED,
+        ExamSessionStatus.BOARD_REVIEW,
+        ExamSessionStatus.TRAINING_REVIEW,
+        ExamSessionStatus.SYSTEM_REVIEW,
+        ExamSessionStatus.FLAGGED,
+    )
+
+    @classmethod
+    def _publishable_q(cls) -> Q:
+        """Strictly matches sessions approved after passing every required review stage."""
+        return Q(status=ExamSessionStatus.APPROVED, is_published=False) & (
+            ~Q(track__in=ExamSession.REVIEWED_TRACKS)
+            | Q(
+                board_decision="APPROVE",
+                board_reviewed_at__isnull=False,
+                training_decision="APPROVE",
+                training_reviewed_at__isnull=False,
+                approved_at__isnull=False,
+            )
+        )
+
+    @classmethod
+    def _has_passed_all_review_stages(cls, session: ExamSession) -> bool:
+        if session.status != ExamSessionStatus.APPROVED or session.is_published:
+            return False
+        if not session.requires_review:
+            return True
+        return (
+            session.board_decision == "APPROVE"
+            and session.board_reviewed_at is not None
+            and session.training_decision == "APPROVE"
+            and session.training_reviewed_at is not None
+            and session.approved_at is not None
+        )
+
     @classmethod
     @transaction.atomic
     def publish_exam(cls, session_id: str, publisher: User) -> ExamSession:
         """
         Publishes certified exam results to the student dashboard.
-        Requires the session to be in APPROVED status.
+        Requires the session to be in APPROVED status after passing all review stages.
         """
         session = ExamSession.objects.select_for_update(of=("self",)).select_related("student").get(id=session_id)
         if session.status != ExamSessionStatus.APPROVED:
             raise ValueError(f"Cannot publish: Session must be in APPROVED status (currently '{session.status}').")
+        if session.is_published:
+            raise ValueError("Cannot publish: Session is already published.")
+        if not cls._has_passed_all_review_stages(session):
+            raise ValueError(
+                "Cannot publish: Candidate has not passed all required review stages "
+                "(Board Review, Training Audit, and System Approval)."
+            )
 
         session.is_published = True
         session.published_by = publisher
@@ -196,29 +240,53 @@ class ExamWorkflowService:
     @classmethod
     @transaction.atomic
     def publish_batch(cls, session_ids: List[str], publisher: User) -> Dict[str, Any]:
-        """Publish a list of approved exam sessions."""
-        sessions = ExamSession.objects.filter(id__in=session_ids, status=ExamSessionStatus.APPROVED)
+        """Publish only approved exam sessions that have passed all review stages."""
+        sessions = list(
+            ExamSession.objects.filter(id__in=session_ids)
+            .filter(cls._publishable_q())
+            .values_list("id", flat=True)
+        )
         published_count = 0
-        for session in sessions:
-            cls.publish_exam(str(session.id), publisher)
+        for sid in sessions:
+            cls.publish_exam(str(sid), publisher)
             published_count += 1
 
         return {
             "requested_count": len(session_ids),
             "published_count": published_count,
+            "skipped_count": max(0, len(session_ids) - published_count),
         }
 
     @classmethod
     @transaction.atomic
     def publish_cohort(cls, cohort_id: str, publisher: User) -> Dict[str, Any]:
-        """Publish all approved exam sessions belonging to a specific cohort."""
+        """
+        Publish ONLY exam sessions in a cohort that have passed all review stages
+        and are in APPROVED status. Sessions still under review at any stage are skipped.
+        """
+        cohort_qs = ExamSession.objects.filter(cohort_id=cohort_id)
+        total_cohort_sessions = cohort_qs.count()
+
         approved_sessions = list(
-            ExamSession.objects.filter(
-                cohort_id=cohort_id,
-                status=ExamSessionStatus.APPROVED,
-            ).values_list("id", flat=True)
+            cohort_qs.filter(cls._publishable_q()).values_list("id", flat=True)
         )
+        approved_id_set = set(approved_sessions)
+
+        skipped_in_review_count = cohort_qs.filter(
+            Q(status__in=cls.IN_REVIEW_STATUSES)
+            | (Q(status=ExamSessionStatus.APPROVED, is_published=False) & ~Q(id__in=approved_id_set))
+        ).count()
+        already_published_count = cohort_qs.filter(
+            Q(status=ExamSessionStatus.PUBLISHED) | Q(is_published=True)
+        ).count()
+        rejected_count = cohort_qs.filter(status=ExamSessionStatus.REJECTED).count()
 
         result = cls.publish_batch([str(sid) for sid in approved_sessions], publisher)
-        result["cohort_id"] = cohort_id
+        result.update({
+            "cohort_id": cohort_id,
+            "total_cohort_sessions": total_cohort_sessions,
+            "skipped_in_review_count": skipped_in_review_count,
+            "already_published_count": already_published_count,
+            "rejected_count": rejected_count,
+        })
         return result
