@@ -123,11 +123,15 @@ class AdminBookingOrderListView(SuccessResponseMixin, generics.ListAPIView):
     pagination_class = StandardResultsPagination
 
     def get_queryset(self):
-        qs = BookingApplication.objects.select_related("partner_teacher").all().order_by("-submitted_at")
+        qs = (
+            BookingApplication.objects.select_related("partner_teacher", "assigned_agent")
+            .all()
+            .order_by("-submitted_at")
+        )
 
-        # Filters
-        state_param = self.request.query_params.get("state")
-        if state_param:
+        # Filters (accept both 'state' and legacy 'status' query params)
+        state_param = self.request.query_params.get("state") or self.request.query_params.get("status")
+        if state_param and state_param.upper() != "ALL":
             qs = qs.filter(state=state_param.upper())
 
         cat_param = self.request.query_params.get("category")
@@ -177,12 +181,18 @@ class AdminBookingAssignAgentView(SuccessResponseMixin, APIView):
         if agent_id and request.user.role == "SYSTEM_ADMIN":
             from apps.accounts.models import User
             try:
-                target_agent = User.objects.get(id=agent_id)
+                target_agent = User.objects.get(id=agent_id, is_active=True)
             except User.DoesNotExist:
                 return self.error_response(
                     code="NOT_FOUND",
-                    message="Target agent user not found.",
+                    message="Target agent user not found or inactive.",
                     status_code=status.HTTP_404_NOT_FOUND,
+                )
+            if getattr(target_agent, "role", None) not in ("AGENT", "TRAINING_ADMIN", "SYSTEM_ADMIN"):
+                return self.error_response(
+                    code="INVALID_AGENT_ROLE",
+                    message="Selected user must be an active Agent, Training Admin, or System Admin.",
+                    status_code=status.HTTP_400_BAD_REQUEST,
                 )
 
         booking = BookingService.assign_agent(
@@ -223,6 +233,12 @@ class AdminBookingStatusUpdateView(SuccessResponseMixin, APIView):
                 user=request.user,
                 reason=notes,
                 request=request,
+            )
+        elif new_state == BookingState.COMPLETED:
+            return self.error_response(
+                code="USE_COMPLETE_ENDPOINT",
+                message="Use the Complete action (with Irembo billing number) to complete a booking.",
+                status_code=status.HTTP_400_BAD_REQUEST,
             )
         else:
             booking = BookingApplication.objects.filter(id=pk).first()

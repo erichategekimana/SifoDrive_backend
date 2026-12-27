@@ -110,6 +110,7 @@ class BookingApplicationListSerializer(serializers.ModelSerializer):
 
     full_name = serializers.CharField(read_only=True)
     partner_teacher_name = serializers.SerializerMethodField()
+    assigned_agent_name = serializers.SerializerMethodField()
     phone_masked = serializers.SerializerMethodField()
 
     class Meta:
@@ -131,8 +132,12 @@ class BookingApplicationListSerializer(serializers.ModelSerializer):
             "state",
             "partner_teacher_name",
             "teacher_name",
+            "assigned_agent",
+            "assigned_agent_name",
             "irembo_billing_number",
+            "irembo_application_number",
             "confirmed_test_date",
+            "confirmed_test_time",
             "confirmed_venue",
             "submitted_at",
             "completed_at",
@@ -141,6 +146,11 @@ class BookingApplicationListSerializer(serializers.ModelSerializer):
 
     def get_partner_teacher_name(self, obj: BookingApplication):
         return obj.partner_teacher.full_name if obj.partner_teacher else None
+
+    def get_assigned_agent_name(self, obj: BookingApplication):
+        if obj.assigned_agent:
+            return obj.assigned_agent.get_full_name() or obj.assigned_agent.phone_number
+        return None
 
     def get_phone_masked(self, obj: BookingApplication):
         return PhoneNumberUtils.obfuscate(obj.phone_number)
