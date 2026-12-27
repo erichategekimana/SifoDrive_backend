@@ -45,6 +45,7 @@ from .views import (
     AdminEnterpriseRegistrationDetailView,
     AdminEnterpriseRegistrationListView,
     AdminPlatformAnalyticsView,
+    PublicAnalyticsTrackView,
     EnterpriseRegistrationCreateView,
     AdminUserCreateView,
     AdminUserDetailView,
@@ -187,6 +188,7 @@ urlpatterns = [
     path("users/<uuid:user_id>/tuition/", AdminUserTuitionUpdateView.as_view(), name="admin-user-tuition"),
     path("admin/stats/", AdminDashboardStatsView.as_view(), name="admin-stats"),
     path("admin/analytics/", AdminPlatformAnalyticsView.as_view(), name="admin-analytics"),
+    path("analytics/track/", PublicAnalyticsTrackView.as_view(), name="public-analytics-track"),
 
     # -------------------------------------------------------------------------
     # Agents & Staff Control Center

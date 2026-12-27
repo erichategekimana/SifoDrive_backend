@@ -17,7 +17,8 @@ import logging
 import time
 
 from django.utils import timezone
-from rest_framework.permissions import IsAuthenticated
+from rest_framework import status
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.views import APIView
 
 from apps.accounts.analytics import (
@@ -26,6 +27,7 @@ from apps.accounts.analytics import (
     resolve_time_window,
     run_provider,
 )
+from apps.accounts.models import PublicPageEvent
 from apps.core.mixins import SuccessResponseMixin
 from apps.core.permissions import IsAdminLevel
 
@@ -102,3 +104,66 @@ class AdminPlatformAnalyticsView(SuccessResponseMixin, APIView):
         )
         response["Cache-Control"] = "no-store"
         return response
+
+
+class PublicAnalyticsTrackView(SuccessResponseMixin, APIView):
+    """
+    POST /api/v1/auth/analytics/track/
+    Cookie-free, anonymous public-page telemetry (no IP or PII stored).
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_scope = "public_form"
+
+    ALLOWED_EVENT_TYPES = {"PAGE_VIEW", "TAB_CLICK", "CTA_CLICK"}
+    ALLOWED_DEVICES = {"mobile", "tablet", "desktop"}
+    ALLOWED_LANGS = {"en", "rw"}
+
+    def post(self, request, *args, **kwargs):
+        data = request.data or {}
+        event_type = str(data.get("event_type", "PAGE_VIEW")).upper()
+        if event_type not in self.ALLOWED_EVENT_TYPES:
+            event_type = "PAGE_VIEW"
+
+        page_path = str(data.get("page_path", "")).strip()[:255]
+        if not page_path.startswith("/"):
+            return self.error_response(
+                code="INVALID_PATH",
+                message="page_path must start with '/'.",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+
+        session_key = str(data.get("session_key", "")).strip()[:64]
+        if not session_key:
+            return self.error_response(
+                code="MISSING_SESSION",
+                message="session_key is required.",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+
+        device_type = str(data.get("device_type", "desktop")).lower()
+        if device_type not in self.ALLOWED_DEVICES:
+            device_type = "desktop"
+
+        language = str(data.get("language", "en")).lower()[:8]
+        if language not in self.ALLOWED_LANGS:
+            language = "en"
+
+        target_label = str(data.get("target_label", "")).strip()[:120]
+        referrer = str(data.get("referrer", "")).strip()[:255]
+
+        PublicPageEvent.objects.create(
+            event_type=event_type,
+            page_path=page_path,
+            target_label=target_label,
+            session_key=session_key,
+            device_type=device_type,
+            language=language,
+            referrer=referrer,
+        )
+        return self.success_response(
+            data={"recorded": True},
+            message="Event recorded.",
+            status_code=status.HTTP_202_ACCEPTED,
+        )

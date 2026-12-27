@@ -99,6 +99,7 @@ from apps.accounts.views.reviewer_views import (
 # Platform Analytics
 from apps.accounts.views.analytics_views import (
     AdminPlatformAnalyticsView,
+    PublicAnalyticsTrackView,
 )
 
 __all__ = [
@@ -161,4 +162,5 @@ __all__ = [
     "ReviewerCertifyView",
     # Analytics
     "AdminPlatformAnalyticsView",
+    "PublicAnalyticsTrackView",
 ]
