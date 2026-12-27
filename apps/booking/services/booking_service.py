@@ -233,6 +233,26 @@ class BookingService:
             agent=agent,
             request=request,
         )
+
+        # Notify assigned agent via SMS (non-blocking)
+        try:
+            if agent.phone_number:
+                agent_name = agent.get_full_name() or agent.phone_number
+                applicant_name = booking.full_name or "Applicant"
+                NotificationService.trigger_automated_sms(
+                    notification_type="BOOKING_ASSIGNED",
+                    phone_number=agent.phone_number,
+                    recipient=agent,
+                    context={
+                        "name": agent_name,
+                        "reference": booking.ticket_number,
+                        "service_name": f"Irembo booking ({applicant_name})",
+                    },
+                    action_url="/agent",
+                )
+        except Exception as exc:
+            logger.warning("Failed to notify agent %s for booking %s: %s", agent.id, booking.ticket_number, exc)
+
         return booking
 
     @classmethod
@@ -312,6 +332,42 @@ class BookingService:
         except Exception as exc:
             logger.warning("Failed to send completion notification for %s: %s", booking.ticket_number, exc)
 
+        # Accrue BOOKING commission for the assigned agent (or completing agent),
+        # whether completed by the agent or an admin. Guard against self-commission.
+        commission_agent = booking.assigned_agent or agent
+        if getattr(commission_agent, "role", None) == "AGENT":
+            if commission_agent.id == booking.applicant_id:
+                logger.info(
+                    "Skipping BOOKING commission on %s: agent %s is also the applicant.",
+                    booking.ticket_number,
+                    commission_agent.id,
+                )
+            else:
+                try:
+                    from apps.accounts.services import AgentService
+                    from apps.accounts.constants import CommissionServiceType
+
+                    AgentService.record_service_commission(
+                        agent=commission_agent,
+                        client=booking.applicant,
+                        service_type=CommissionServiceType.BOOKING,
+                        service_reference=booking.ticket_number,
+                        amount_paid_by_client=booking.price_rwf or None,
+                        notes=f"Irembo booking {booking.ticket_number} completed",
+                    )
+                except ValueError as exc:
+                    logger.info(
+                        "BOOKING commission not recorded for %s: %s",
+                        booking.ticket_number,
+                        exc,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Unexpected error recording BOOKING commission for %s: %s",
+                        booking.ticket_number,
+                        exc,
+                    )
+
         logger.info("Booking %s marked COMPLETED by agent %s", booking.ticket_number, agent.id)
         return booking
 
@@ -346,9 +402,11 @@ class BookingService:
         )
 
         try:
+            from apps.notifications.models import NotificationType
+
             NotificationService.send_notification(
                 recipient=booking.applicant,
-                notification_type="BOOKING_SLOTS_EXHAUSTED",
+                notification_type=NotificationType.BOOKING_SLOTS_EXHAUSTED,
                 channel="SMS",
                 priority=NotificationPriority.NORMAL,
                 context={"ticket_number": booking.ticket_number},
@@ -394,6 +452,23 @@ class BookingService:
             reason=reason or "Booking cancelled",
             request=request,
         )
+
+        # Notify applicant of cancellation (non-blocking)
+        try:
+            NotificationService.trigger_automated_sms(
+                notification_type="BOOKING_CANCELLED",
+                phone_number=booking.phone_number or booking.applicant.phone_number,
+                recipient=booking.applicant,
+                context={
+                    "name": booking.full_name or "Applicant",
+                    "reference": booking.ticket_number,
+                    "service_name": "Irembo booking",
+                },
+                action_url="/irembo/queue",
+            )
+        except Exception as exc:
+            logger.warning("Failed to send cancellation SMS for %s: %s", booking.ticket_number, exc)
+
         return booking
 
     @classmethod

@@ -163,6 +163,8 @@ class BookingApplicationDetailSerializer(serializers.ModelSerializer):
     partner_teacher = PartnerTeacherDropdownSerializer(read_only=True)
     assigned_agent_name = serializers.SerializerMethodField()
     decrypted_national_id = serializers.SerializerMethodField()
+    commission_info = serializers.SerializerMethodField()
+    is_self_assigned = serializers.SerializerMethodField()
 
     class Meta:
         model = BookingApplication
@@ -194,6 +196,8 @@ class BookingApplicationDetailSerializer(serializers.ModelSerializer):
             "confirmed_venue",
             "confirmation_pdf",
             "agent_notes",
+            "commission_info",
+            "is_self_assigned",
             "submitted_at",
             "completed_at",
             "created_at",
@@ -205,6 +209,28 @@ class BookingApplicationDetailSerializer(serializers.ModelSerializer):
         if obj.assigned_agent:
             return obj.assigned_agent.get_full_name() or obj.assigned_agent.phone_number
         return None
+
+    def get_is_self_assigned(self, obj: BookingApplication) -> bool:
+        return bool(obj.assigned_agent_id and obj.assigned_agent_id == obj.applicant_id)
+
+    def get_commission_info(self, obj: BookingApplication):
+        try:
+            from apps.accounts.models import AgentCommission
+            from apps.accounts.constants import CommissionServiceType
+
+            comm = AgentCommission.objects.filter(
+                service_type=CommissionServiceType.BOOKING,
+                service_reference=obj.ticket_number,
+            ).first()
+            if not comm:
+                return None
+            return {
+                "amount_rwf": comm.commission_amount_rwf,
+                "status": comm.status,
+                "agent_name": comm.agent.get_full_name() or comm.agent.phone_number,
+            }
+        except Exception:
+            return None
 
     def get_decrypted_national_id(self, obj: BookingApplication):
         request = self.context.get("request")

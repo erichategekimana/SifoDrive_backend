@@ -366,18 +366,7 @@ class AgentBookingOrderCompleteView(SuccessResponseMixin, APIView):
             request=request,
         )
 
-        # Automatically accrue BOOKING commission once for this ticket_number
-        try:
-            AgentService.record_service_commission(
-                agent=request.user,
-                client=booking.applicant,
-                service_type=CommissionServiceType.BOOKING,
-                service_reference=booking.ticket_number,
-                notes=f"Irembo booking {booking.ticket_number} completed",
-            )
-        except ValueError:
-            pass
-
+        # Commission accrual is handled centrally in BookingService.complete_booking().
         out_serializer = BookingApplicationDetailSerializer(booking, context={"request": request})
         return self.success_response(
             data=out_serializer.data,
